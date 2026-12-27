@@ -1,0 +1,65 @@
+name: AV Studio Cloud Readiness
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: av-studio-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install media dependencies
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg libgl1 fonts-noto-core fonts-noto-extra
+      - name: Install backend
+        run: python -m pip install -e '.[postgres]'
+      - name: Run backend tests
+        run: python -m pytest -q backend/tests
+
+  android-cloud-build:
+    needs: backend-tests
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && vars.AV_CLOUD_URL != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      AV_CLOUD_URL: ${{ vars.AV_CLOUD_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify live HTTPS backend
+        run: |
+          python - <<'PY'
+          import json, os, urllib.parse, urllib.request
+          url = os.environ['AV_CLOUD_URL'].rstrip('/')
+          parsed = urllib.parse.urlsplit(url)
+          if parsed.scheme != 'https' or not parsed.hostname:
+              raise SystemExit('AV_CLOUD_URL must be a real HTTPS backend')
+          with urllib.request.urlopen(url + '/api/v1/system/health', timeout=90) as response:
+              assert json.load(response)['status'] == 'ok'
+          PY
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Build test APKs against cloud API
+        working-directory: android
+        run: bash ./gradlew --no-daemon assembleStandardDebug assembleLiteDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: AV-Studio-cloud-test-APKs
+          path: android/app/build/outputs/apk/**/debug/*.apk
+          if-no-files-found: error
+          retention-days: 7
