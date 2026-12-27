@@ -1,0 +1,653 @@
+"""Text overlay PNG card renderer (Devanagari & multilingual safe) + full FFmpeg plan renderer."""
+
+from __future__ import annotations
+
+import logging
+import os
+import subprocess
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from PIL import Image, ImageDraw, ImageFont
+
+from av_backend.schemas.editing_plan import (
+    BackgroundMusicOperation,
+    ColorGradeOperation,
+    EditingPlanSchema,
+    KeyframeAnimationOperation,
+    LogoOverlayOperation,
+    PictureInPictureOperation,
+    SplitScreenOperation,
+    TextOverlayOperation,
+    TransformOperation,
+    TransitionOperation,
+    TrimOperation,
+    VideoEnhancementOperation,
+)
+from av_video.analysis.inspector import probe_media
+from av_video.effects.filter_builder import (
+    build_color_grade_filters,
+    build_enhancement_filters,
+    build_keyframe_motion_filters,
+    build_scale_pad_or_reframe,
+    build_transform_filters,
+)
+from av_video.subtitles.subtitle_builder import (
+    SubtitleSegment,
+    clip_segments_to_duration,
+    write_ass,
+    write_srt,
+    write_vtt,
+)
+from av_video.transitions import resolve_xfade_name
+
+logger = logging.getLogger(__name__)
+
+
+def _find_unicode_font() -> str | None:
+    """Locate a Unicode-capable font supporting Latin + Devanagari across Windows/Linux."""
+    candidates = [
+        r"C:\Windows\Fonts\Nirmala.ttf",
+        r"C:\Windows\Fonts\NirmalaB.ttf",
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    ]
+    for c in candidates:
+        if Path(c).is_file():
+            return c
+    return None
+
+
+def _hex_to_rgba(hex_str: str | None, default_alpha: int = 230) -> tuple[int, int, int, int]:
+    if not hex_str:
+        return (9, 9, 11, default_alpha)
+    clean = hex_str.strip().lstrip("#")
+    if len(clean) == 8:
+        return (int(clean[0:2], 16), int(clean[2:4], 16), int(clean[4:6], 16), int(clean[6:8], 16))
+    if len(clean) == 6:
+        return (int(clean[0:2], 16), int(clean[2:4], 16), int(clean[4:6], 16), default_alpha)
+    return (255, 255, 255, default_alpha)
+
+
+def render_overlay_card_png(
+    op: TextOverlayOperation,
+    frame_w: int,
+    frame_h: int,
+    out_path: Path,
+) -> tuple[Path, int, int]:
+    """Render anti-aliased RGBA title/lower-third/CTA pill card via Pillow."""
+    font_path = _find_unicode_font()
+    font_size = max(26, int(min(frame_w, frame_h) * (0.044 if op.role in {"intro_hook", "title"} else 0.034)))
+    font = ImageFont.truetype(font_path, font_size) if font_path else ImageFont.load_default()
+
+    # Wrap text so it never overflows horizontal safe area
+    max_text_w = int(frame_w * 0.78)
+    dummy = Image.new("RGBA", (frame_w, 200), (0, 0, 0, 0))
+    draw = ImageDraw.Draw(dummy)
+
+    words = op.text.strip().split()
+    lines: list[str] = []
+    current = ""
+    for w in words:
+        trial = f"{current} {w}".strip()
+        bbox = draw.textbbox((0, 0), trial, font=font)
+        if bbox[2] - bbox[0] <= max_text_w or not current:
+            current = trial
+        else:
+            lines.append(current)
+            current = w
+    if current:
+        lines.append(current)
+
+    line_heights = []
+    max_line_w = 0
+    for ln in lines:
+        bb = draw.textbbox((0, 0), ln, font=font)
+        max_line_w = max(max_line_w, bb[2] - bb[0])
+        line_heights.append(max(font_size, bb[3] - bb[1]))
+
+    pad_x = int(font_size * 0.85)
+    pad_y = int(font_size * 0.55)
+    gap = int(font_size * 0.25)
+    card_w = min(frame_w - 40, max_line_w + pad_x * 2)
+    card_h = sum(line_heights) + gap * max(0, len(lines) - 1) + pad_y * 2
+
+    img = Image.new("RGBA", (card_w, card_h), (0, 0, 0, 0))
+    cdraw = ImageDraw.Draw(img)
+    bg_rgba = _hex_to_rgba(op.background_color, 210)
+    fg_rgba = _hex_to_rgba(op.font_color, 255)
+    cdraw.rounded_rectangle([(0, 0), (card_w - 1, card_h - 1)], radius=max(12, font_size // 2), fill=bg_rgba)
+
+    y = pad_y
+    for ln, lh in zip(lines, line_heights):
+        bb = cdraw.textbbox((0, 0), ln, font=font)
+        lw = bb[2] - bb[0]
+        x = (card_w - lw) // 2
+        cdraw.text((x, y), ln, font=font, fill=fg_rgba)
+        y += lh + gap
+
+    img.save(out_path, format="PNG")
+
+    x_pos = (frame_w - card_w) // 2
+    if op.position == "top_center":
+        y_pos = int(frame_h * 0.08)
+    elif op.position == "center":
+        y_pos = (frame_h - card_h) // 2
+    else:
+        y_pos = int(frame_h * 0.72)
+    return out_path, max(0, x_pos), max(0, y_pos)
+
+
+@dataclass
+class RenderOutput:
+    video_path: Path
+    duration_seconds: float
+    width: int
+    height: int
+    fps: float
+    has_audio: bool
+    srt_path: Path | None = None
+    vtt_path: Path | None = None
+
+
+def _run_ffmpeg(cmd: list[str], cwd: Path, timeout_sec: int = 900) -> None:
+    logger.info("Executing FFmpeg command (%d args) in %s", len(cmd), cwd.name)
+    proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout_sec, shell=False)
+    if proc.returncode != 0:
+        tail = "\n".join((proc.stderr or "").splitlines()[-25:])
+        raise RuntimeError(f"FFmpeg render failed (code {proc.returncode}): {tail}")
+
+
+def execute_editing_plan(
+    plan: EditingPlanSchema,
+    source_paths: dict[str, tuple[Path, str, dict[str, Any]]],  # id -> (path, media_type, analysis_dict)
+    work_dir: Path,
+    output_path: Path,
+    subtitle_segments: list[SubtitleSegment] | None = None,
+    music_file_path: Path | None = None,
+    logo_file_path: Path | None = None,
+    audio_filter_chain: str | None = None,
+    ffmpeg_bin: str = "ffmpeg",
+    ffprobe_bin: str = "ffprobe",
+    progress_cb: Callable[[float, str], None] | None = None,
+) -> RenderOutput:
+    """
+    Compile validated EditingPlanSchema into real allowlisted FFmpeg operations
+    and produce an actual playable media file.
+    """
+    work_dir.mkdir(parents=True, exist_ok=True)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    target_w = plan.resolution.width
+    target_h = plan.resolution.height
+    target_fps = plan.export.fps
+
+    trim_ops = [op for op in plan.operations if isinstance(op, TrimOperation)]
+    if not trim_ops:
+        raise ValueError("Editing plan contains no source clips to render.")
+
+    transform_ops = [op for op in plan.operations if isinstance(op, TransformOperation)]
+    color_ops = [op for op in plan.operations if isinstance(op, ColorGradeOperation)]
+    enhance_ops = [op for op in plan.operations if isinstance(op, VideoEnhancementOperation)]
+    keyframe_ops = [op for op in plan.operations if isinstance(op, KeyframeAnimationOperation)]
+    transition_ops = [op for op in plan.operations if isinstance(op, TransitionOperation)]
+    text_ops = [op for op in plan.operations if isinstance(op, TextOverlayOperation)]
+    logo_ops = [op for op in plan.operations if isinstance(op, LogoOverlayOperation)]
+    music_ops = [op for op in plan.operations if isinstance(op, BackgroundMusicOperation)]
+    pip_ops = [op for op in plan.operations if isinstance(op, PictureInPictureOperation)]
+    split_ops = [op for op in plan.operations if isinstance(op, SplitScreenOperation)]
+    sub_ops = [op for op in plan.operations if op.type == "generate_subtitles"]
+
+    # Stage 1: Normalize each trimmed segment into intermediate TS/MP4 segment
+    # Keeping segment files avoids massive filter_complex RAM spikes on 8 GB hardware.
+    segment_paths: list[Path] = []
+    segment_durations: list[float] = []
+
+    for idx, clip in enumerate(trim_ops):
+        if progress_cb:
+            progress_cb(10.0 + (idx / max(1, len(trim_ops))) * 35.0, f"Rendering clip {idx + 1}/{len(trim_ops)}")
+
+        if clip.source_id not in source_paths:
+            raise ValueError(f"Unknown source_id '{clip.source_id}' in editing plan.")
+        src_path, media_type, analysis = source_paths[clip.source_id]
+        probe = probe_media(src_path, ffprobe_bin=ffprobe_bin)
+
+        seg_dur = round(max(0.2, (clip.end_seconds - clip.start_seconds) / clip.speed), 3)
+        seg_out = work_dir / f"seg_{idx:03d}.mp4"
+
+        # Smart reframe coordinates from video analysis
+        scenes = analysis.get("scenes", [])
+        cx, cy = 0.5, 0.5
+        if scenes:
+            matching = [s for s in scenes if s.get("end_seconds", 0) >= clip.start_seconds and s.get("start_seconds", 0) <= clip.end_seconds]
+            if matching:
+                cx = float(matching[0].get("subject_center_x", 0.5))
+                cy = float(matching[0].get("subject_center_y", 0.5))
+
+        smart_reframe = any(t.smart_reframe_face_track for t in transform_ops)
+
+        vfilters: list[str] = []
+        if media_type == "image":
+            # Convert static image to timed video clip with optional Ken Burns motion
+            vfilters.extend(build_scale_pad_or_reframe(target_w, target_h, probe.width, probe.height, smart_reframe=True))
+            kf = keyframe_ops[0] if keyframe_ops else KeyframeAnimationOperation(effect="ken_burns_zoom_in")
+            vfilters.extend(build_keyframe_motion_filters(kf, target_w, target_h, target_fps, seg_dur))
+        else:
+            for t in transform_ops:
+                vfilters.extend(build_transform_filters(t))
+            vfilters.extend(build_scale_pad_or_reframe(target_w, target_h, probe.width, probe.height, smart_reframe, cx, cy))
+            if clip.reverse:
+                vfilters.append("reverse")
+            if abs(clip.speed - 1.0) > 0.01:
+                vfilters.append(f"setpts={1.0 / clip.speed:.4f}*PTS")
+            vfilters.append(f"fps={target_fps:.2f}")
+
+        for enh in enhance_ops:
+            vfilters.extend(build_enhancement_filters(enh))
+        for cg in color_ops:
+            vfilters.extend(build_color_grade_filters(cg))
+        vfilters.append("format=yuv420p")
+
+        vf_str = ",".join(vfilters)
+
+        if media_type == "image":
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-loop",
+                "1",
+                "-t",
+                f"{seg_dur:.3f}",
+                "-i",
+                str(src_path),
+                "-f",
+                "lavfi",
+                "-t",
+                f"{seg_dur:.3f}",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-vf",
+                vf_str,
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "18",
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-shortest",
+                str(seg_out),
+            ]
+        else:
+            raw_dur = max(0.2, clip.end_seconds - clip.start_seconds)
+            afilters: list[str] = []
+            if probe.has_audio:
+                if clip.reverse:
+                    afilters.append("areverse")
+                if abs(clip.speed - 1.0) > 0.01:
+                    # Chain atempo within [0.5..2.0] bounds
+                    spd = clip.speed
+                    while spd > 2.0:
+                        afilters.append("atempo=2.0")
+                        spd /= 2.0
+                    while spd < 0.5:
+                        afilters.append("atempo=0.5")
+                        spd /= 0.5
+                    afilters.append(f"atempo={spd:.4f}")
+                if audio_filter_chain and not plan.voice_policy.restore_original_voice:
+                    afilters.append(audio_filter_chain)
+                afilters.append("aresample=48000:async=1")
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-ss",
+                    f"{clip.start_seconds:.3f}",
+                    "-t",
+                    f"{raw_dur:.3f}",
+                    "-i",
+                    str(src_path),
+                    "-vf",
+                    vf_str,
+                    "-af",
+                    ",".join(afilters),
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "18",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    str(seg_out),
+                ]
+            else:
+                cmd = [
+                    ffmpeg_bin,
+                    "-y",
+                    "-ss",
+                    f"{clip.start_seconds:.3f}",
+                    "-t",
+                    f"{raw_dur:.3f}",
+                    "-i",
+                    str(src_path),
+                    "-f",
+                    "lavfi",
+                    "-t",
+                    f"{seg_dur:.3f}",
+                    "-i",
+                    "anullsrc=channel_layout=stereo:sample_rate=48000",
+                    "-vf",
+                    vf_str,
+                    "-map",
+                    "0:v:0",
+                    "-map",
+                    "1:a:0",
+                    "-c:v",
+                    "libx264",
+                    "-preset",
+                    "veryfast",
+                    "-crf",
+                    "18",
+                    "-c:a",
+                    "aac",
+                    "-ar",
+                    "48000",
+                    "-ac",
+                    "2",
+                    "-shortest",
+                    str(seg_out),
+                ]
+
+        _run_ffmpeg(cmd, cwd=work_dir)
+        seg_probe = probe_media(seg_out, ffprobe_bin=ffprobe_bin)
+        segment_paths.append(seg_out)
+        segment_durations.append(seg_probe.duration_seconds or seg_dur)
+
+    # Stage 2: Merge / Transition segments into base timeline
+    if progress_cb:
+        progress_cb(52.0, "Stitching clips and transitions")
+
+    merged_path = work_dir / "merged_base.mp4"
+    if len(segment_paths) == 1:
+        merged_path = segment_paths[0]
+    elif transition_ops:
+        # Chain xfade + acrossfade sequentially
+        inputs: list[str] = []
+        for sp in segment_paths:
+            inputs.extend(["-i", str(sp)])
+        filter_parts: list[str] = []
+        cur_v = "[0:v]"
+        cur_a = "[0:a]"
+        accum_dur = segment_durations[0]
+        for i in range(1, len(segment_paths)):
+            tr = transition_ops[min(i - 1, len(transition_ops) - 1)]
+            tr_name = resolve_xfade_name(tr.style)
+            tr_dur = min(tr.duration_seconds, max(0.15, min(accum_dur, segment_durations[i]) * 0.4))
+            offset = max(0.05, accum_dur - tr_dur)
+            out_v = f"[v{i}]"
+            out_a = f"[a{i}]"
+            filter_parts.append(f"{cur_v}[{i}:v]xfade=transition={tr_name}:duration={tr_dur:.3f}:offset={offset:.3f}{out_v}")
+            filter_parts.append(f"{cur_a}[{i}:a]acrossfade=d={tr_dur:.3f}{out_a}")
+            cur_v = out_v
+            cur_a = out_a
+            accum_dur = offset + segment_durations[i]
+
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            *inputs,
+            "-filter_complex",
+            ";".join(filter_parts),
+            "-map",
+            cur_v,
+            "-map",
+            cur_a,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "18",
+            "-c:a",
+            "aac",
+            "-ar",
+            "48000",
+            "-ac",
+            "2",
+            str(merged_path),
+        ]
+        _run_ffmpeg(cmd, cwd=work_dir)
+    else:
+        concat_file = work_dir / "concat.txt"
+        concat_file.write_text(
+            "\n".join(f"file '{p.name}'" for p in segment_paths),
+            encoding="utf-8",
+        )
+        cmd = [
+            ffmpeg_bin,
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            concat_file.name,
+            "-c",
+            "copy",
+            str(merged_path),
+        ]
+        _run_ffmpeg(cmd, cwd=work_dir)
+
+    base_probe = probe_media(merged_path, ffprobe_bin=ffprobe_bin)
+    total_dur = base_probe.duration_seconds or sum(segment_durations)
+
+    # Stage 3: Compositing (Split screen / PIP / Overlays / Subtitles / Audio ducking / Final Encode)
+    if progress_cb:
+        progress_cb(70.0, "Compositing overlays, subtitles, and audio mix")
+
+    inputs = ["-i", str(merged_path)]
+    next_idx = 1
+    filter_parts = []
+    cur_v = "[0:v]"
+    cur_a = "[0:a]"
+
+    # Optional Split-screen
+    if split_ops and split_ops[0].secondary_source_id in source_paths:
+        sec_path, _, _ = source_paths[split_ops[0].secondary_source_id]
+        inputs.extend(["-i", str(sec_path)])
+        si = next_idx
+        next_idx += 1
+        if split_ops[0].layout == "horizontal":
+            half_w = (target_w // 2) // 2 * 2
+            filter_parts.append(f"{cur_v}scale={half_w}:{target_h}:force_original_aspect_ratio=increase,crop={half_w}:{target_h}[spl_l]")
+            filter_parts.append(f"[{si}:v]scale={half_w}:{target_h}:force_original_aspect_ratio=increase,crop={half_w}:{target_h}[spl_r]")
+            filter_parts.append("[spl_l][spl_r]hstack=inputs=2[v_split]")
+        else:
+            half_h = (target_h // 2) // 2 * 2
+            filter_parts.append(f"{cur_v}scale={target_w}:{half_h}:force_original_aspect_ratio=increase,crop={target_w}:{half_h}[spl_t]")
+            filter_parts.append(f"[{si}:v]scale={target_w}:{half_h}:force_original_aspect_ratio=increase,crop={target_w}:{half_h}[spl_b]")
+            filter_parts.append("[spl_t][spl_b]vstack=inputs=2[v_split]")
+        cur_v = "[v_split]"
+
+    # Optional Picture-in-Picture
+    for pi_idx, pip in enumerate(pip_ops[:2]):
+        if pip.overlay_source_id not in source_paths:
+            continue
+        pip_path, _, _ = source_paths[pip.overlay_source_id]
+        inputs.extend(["-i", str(pip_path)])
+        si = next_idx
+        next_idx += 1
+        pip_w = max(120, int(target_w * pip.scale_ratio) // 2 * 2)
+        margin = max(24, int(min(target_w, target_h) * 0.04))
+        pos_expr = {
+            "top_left": f"{margin}:{margin}",
+            "top_right": f"W-w-{margin}:{margin}",
+            "bottom_left": f"{margin}:H-h-{margin}",
+            "bottom_right": f"W-w-{margin}:H-h-{margin}",
+        }[pip.position]
+        end_t = pip.end_seconds if pip.end_seconds else total_dur
+        filter_parts.append(f"[{si}:v]scale={pip_w}:-2[pip_s_{pi_idx}]")
+        filter_parts.append(f"{cur_v}[pip_s_{pi_idx}]overlay={pos_expr}:enable='between(t,{pip.start_seconds:.2f},{end_t:.2f})'[v_pip_{pi_idx}]")
+        cur_v = f"[v_pip_{pi_idx}]"
+
+    # Optional Subtitles (burned ASS + SRT/VTT files exported alongside)
+    srt_path: Path | None = None
+    vtt_path: Path | None = None
+    if sub_ops and subtitle_segments:
+        clipped_subs = clip_segments_to_duration(subtitle_segments, total_dur)
+        if clipped_subs:
+            sub_cfg = sub_ops[0]
+            srt_path = write_srt(clipped_subs, work_dir / "subtitles.srt")
+            vtt_path = write_vtt(clipped_subs, work_dir / "subtitles.vtt")
+            if sub_cfg.burn_in:
+                pos = "bottom" if sub_cfg.position == "auto_safe" else sub_cfg.position
+                # Use safe_subtitle_zone from primary video analysis if auto_safe
+                if sub_cfg.position == "auto_safe":
+                    first_src_analysis = source_paths[trim_ops[0].source_id][2]
+                    pos = first_src_analysis.get("safe_subtitle_zone", "bottom")
+                write_ass(
+                    clipped_subs,
+                    work_dir / "subtitles.ass",
+                    play_res_x=target_w,
+                    play_res_y=target_h,
+                    style_name=sub_cfg.style,
+                    position=pos,
+                    font_family=sub_cfg.font_family,
+                    font_size=sub_cfg.font_size,
+                    primary_color=sub_cfg.primary_color,
+                    highlight_color=sub_cfg.highlight_color,
+                    outline_color=sub_cfg.outline_color,
+                )
+                filter_parts.append(f"{cur_v}ass=subtitles.ass[v_sub]")
+                cur_v = "[v_sub]"
+
+    # Optional Text Overlay Cards (Pillow PNG RGBA overlay)
+    for ti, top in enumerate(text_ops[:8]):
+        card_png, cx, cy = render_overlay_card_png(top, target_w, target_h, work_dir / f"card_{ti}.png")
+        inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", card_png.name])
+        si = next_idx
+        next_idx += 1
+        end_clamped = min(total_dur, max(top.start_seconds + 0.3, top.end_seconds))
+        filter_parts.append(
+            f"{cur_v}[{si}:v]overlay={cx}:{cy}:enable='between(t,{top.start_seconds:.2f},{end_clamped:.2f})'[v_txt_{ti}]"
+        )
+        cur_v = f"[v_txt_{ti}]"
+
+    # Optional Logo / User-requested Brand Watermark
+    if logo_ops and logo_file_path and logo_file_path.is_file():
+        lop = logo_ops[0]
+        inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", str(logo_file_path)])
+        si = next_idx
+        next_idx += 1
+        logo_w = max(48, int(target_w * lop.scale_width_ratio) // 2 * 2)
+        margin = max(20, int(min(target_w, target_h) * 0.035))
+        pos_expr = {
+            "top_left": f"{margin}:{margin}",
+            "top_right": f"W-w-{margin}:{margin}",
+            "bottom_left": f"{margin}:H-h-{margin}",
+            "bottom_right": f"W-w-{margin}:H-h-{margin}",
+        }[lop.position]
+        filter_parts.append(
+            f"[{si}:v]scale={logo_w}:-1,format=rgba,colorchannelmixer=aa={lop.opacity:.2f}[logo_s]"
+        )
+        filter_parts.append(f"{cur_v}[logo_s]overlay={pos_expr}[v_logo]")
+        cur_v = "[v_logo]"
+
+    # Optional Background Music with Automatic Ducking under Speech
+    if music_ops and music_file_path and music_file_path.is_file():
+        mop = music_ops[0]
+        inputs.extend(["-stream_loop", "-1", "-i", str(music_file_path)])
+        si = next_idx
+        next_idx += 1
+        fade_out_start = max(0.0, total_dur - mop.fade_out_seconds)
+        music_chain = (
+            f"[{si}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d={mop.fade_in_seconds:.2f},"
+            f"afade=t=out:st={fade_out_start:.2f}:d={mop.fade_out_seconds:.2f},"
+            f"volume={mop.volume:.3f}[bgm]"
+        )
+        filter_parts.append(music_chain)
+        if mop.duck_under_speech:
+            filter_parts.append(f"{cur_a}asplit=2[voice_main][voice_sc]")
+            filter_parts.append("[bgm][voice_sc]sidechaincompress=threshold=0.03:ratio=6:attack=80:release=450[bgm_ducked]")
+            filter_parts.append("[voice_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a_mix]")
+        else:
+            filter_parts.append(f"{cur_a}[bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a_mix]")
+        cur_a = "[a_mix]"
+
+    # Final container & codec encode
+    v_map = cur_v if cur_v != "[0:v]" else "0:v:0"
+    a_map = cur_a if cur_a != "[0:a]" else "0:a:0"
+    fmt = plan.export.format
+    if fmt in {"mp3", "wav", "aac"}:
+        # Audio-only export
+        cmd = [ffmpeg_bin, "-y", *inputs]
+        if filter_parts:
+            cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", a_map])
+        else:
+            cmd.extend(["-map", "0:a:0"])
+        if fmt == "mp3":
+            cmd.extend(["-c:a", "libmp3lame", "-b:a", f"{plan.export.audio_bitrate_kbps}k"])
+        elif fmt == "wav":
+            cmd.extend(["-c:a", "pcm_s16le"])
+        else:
+            cmd.extend(["-c:a", "aac", "-b:a", f"{plan.export.audio_bitrate_kbps}k"])
+        cmd.append(str(output_path))
+    elif fmt == "gif":
+        cmd = [ffmpeg_bin, "-y", *inputs]
+        if filter_parts:
+            filter_parts.append(f"{cur_v}fps={min(15.0, target_fps):.1f},scale={min(720, target_w)}:-1:flags=lanczos[v_gif]")
+            cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[v_gif]", str(output_path)])
+        else:
+            cmd.extend(["-vf", f"fps={min(15.0, target_fps):.1f},scale={min(720, target_w)}:-1:flags=lanczos", str(output_path)])
+    else:
+        vcodec = plan.export.video_codec
+        acodec = "libopus" if fmt == "webm" else plan.export.audio_codec
+        if fmt == "webm" and vcodec not in {"libvpx-vp9"}:
+            vcodec = "libvpx-vp9"
+        cmd = [ffmpeg_bin, "-y", *inputs]
+        if filter_parts:
+            cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", v_map, "-map", a_map])
+        else:
+            cmd.extend(["-map", "0:v:0", "-map", "0:a:0"])
+        cmd.extend(["-c:v", vcodec])
+        if vcodec in {"libx264", "libx265"}:
+            cmd.extend(["-preset", "fast", "-crf", str(plan.export.crf), "-pix_fmt", "yuv420p"])
+        elif vcodec == "libvpx-vp9":
+            cmd.extend(["-b:v", "0", "-crf", str(max(24, plan.export.crf + 6)), "-deadline", "realtime"])
+        cmd.extend(["-c:a", acodec, "-b:a", f"{plan.export.audio_bitrate_kbps}k"])
+        if fmt in {"mp4", "mov"}:
+            cmd.extend(["-movflags", "+faststart"])
+        cmd.append(str(output_path))
+
+    if progress_cb:
+        progress_cb(85.0, "Encoding final output")
+    _run_ffmpeg(cmd, cwd=work_dir)
+
+    final_probe = probe_media(output_path, ffprobe_bin=ffprobe_bin)
+    if progress_cb:
+        progress_cb(95.0, "Render complete")
+
+    return RenderOutput(
+        video_path=output_path,
+        duration_seconds=final_probe.duration_seconds or total_dur,
+        width=final_probe.width or target_w,
+        height=final_probe.height or target_h,
+        fps=final_probe.fps or target_fps,
+        has_audio=final_probe.has_audio,
+        srt_path=srt_path,
+        vtt_path=vtt_path,
+    )

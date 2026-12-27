@@ -1,0 +1,647 @@
+package com.avstudio.app
+
+import android.content.Context
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.viewModelScope
+import com.avstudio.app.data.ChunkedUploadManager
+import com.avstudio.app.data.SettingsDataStore
+import com.avstudio.app.data.local.ActiveJobEntity
+import com.avstudio.app.data.local.CachedProjectEntity
+import com.avstudio.app.data.local.ProjectCacheDao
+import com.avstudio.app.domain.HybridTaskRouter
+import com.avstudio.app.features.export.ExportSaver
+import com.avstudio.app.features.voice_commands.VoiceCommandRecorder
+import com.avstudio.app.services.JobMonitorWorker
+import com.avstudio.core.model.*
+import com.avstudio.core.network.AvStudioApi
+import com.avstudio.core.security.TokenStore
+import dagger.hilt.android.lifecycle.HiltViewModel
+import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
+import okhttp3.MediaType.Companion.toMediaTypeOrNull
+import okhttp3.MultipartBody
+import okhttp3.RequestBody.Companion.asRequestBody
+import java.io.File
+import javax.inject.Inject
+
+data class PendingUploadItem(
+    val uri: Uri,
+    val mediaType: String,
+    val label: String
+)
+
+data class AppUiState(
+    val isLoggedIn: Boolean = false,
+    val onboardingSeen: Boolean = false,
+    val userProfile: UserProfileDto? = null,
+    val themeMode: String = "dark",
+    val language: String = "auto",
+    val backendBaseUrl: String = BuildConfig.DEFAULT_API_BASE_URL,
+    val isBusy: Boolean = false,
+    val statusBanner: String? = null,
+    val errorBanner: String? = null,
+    val projects: List<ProjectDto> = emptyList(),
+    val activeProject: ProjectDto? = null,
+    val projectMedia: List<SourceMediaDto> = emptyList(),
+    val projectVersions: List<ProjectVersionDto> = emptyList(),
+    val conversation: List<ConversationMessageDto> = emptyList(),
+    val activeJob: ProcessingJobDto? = null,
+    val uploadProgress: Float? = null,
+    val uploadStatusText: String? = null,
+    val brandKits: List<BrandProfileDto> = emptyList(),
+    val voiceProfiles: List<VoiceProfileDto> = emptyList(),
+    val preferences: List<UserPreferenceDto> = emptyList(),
+    val referenceStyles: List<ReferenceStyleDto> = emptyList(),
+    val generatedAssets: List<GeneratedAssetDto> = emptyList(),
+    val exports: List<ExportDto> = emptyList(),
+    val capabilities: SystemCapabilitiesDto? = null,
+    val isRecordingVoice: Boolean = false,
+    val recordedVoiceFile: File? = null,
+    val voiceTranscriptDraft: String = "",
+    val devAuthTokenHint: String? = null
+)
+
+@HiltViewModel
+class AppViewModel @Inject constructor(
+    @ApplicationContext private val context: Context,
+    private val api: AvStudioApi,
+    private val tokenStore: TokenStore,
+    private val settingsStore: SettingsDataStore,
+    private val cacheDao: ProjectCacheDao,
+    private val uploadManager: ChunkedUploadManager,
+    val hybridRouter: HybridTaskRouter,
+    val voiceRecorder: VoiceCommandRecorder,
+    val exportSaver: ExportSaver
+) : ViewModel() {
+
+    private val _state = MutableStateFlow(
+        AppUiState(
+            isLoggedIn = tokenStore.isLoggedIn(),
+            backendBaseUrl = tokenStore.getBackendBaseUrl(BuildConfig.DEFAULT_API_BASE_URL)
+        )
+    )
+    val state: StateFlow<AppUiState> = _state.asStateFlow()
+
+    val runningJobsFromDb: StateFlow<List<ActiveJobEntity>> =
+        cacheDao.observeRunningJobs().stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
+
+    init {
+        viewModelScope.launch {
+            settingsStore.themeMode.collect { mode ->
+                _state.update { it.copy(themeMode = mode) }
+            }
+        }
+        viewModelScope.launch {
+            settingsStore.appLanguage.collect { lang ->
+                _state.update { it.copy(language = lang) }
+            }
+        }
+        viewModelScope.launch {
+            settingsStore.onboardingSeen.collect { seen ->
+                _state.update { it.copy(onboardingSeen = seen) }
+            }
+        }
+        if (tokenStore.isLoggedIn()) {
+            refreshDashboard()
+            resumeOngoingJobsIfAny()
+        }
+    }
+
+    fun clearMessages() {
+        _state.update { it.copy(statusBanner = null, errorBanner = null) }
+    }
+
+    fun markOnboardingComplete() {
+        viewModelScope.launch { settingsStore.setOnboardingSeen(true) }
+    }
+
+    fun setThemeMode(mode: String) {
+        viewModelScope.launch { settingsStore.setThemeMode(mode) }
+    }
+
+    fun setLanguage(lang: String) {
+        viewModelScope.launch { settingsStore.setLanguage(lang) }
+    }
+
+    fun updateBackendUrl(url: String) {
+        tokenStore.setBackendBaseUrl(url)
+        _state.update {
+            it.copy(
+                backendBaseUrl = tokenStore.getBackendBaseUrl(BuildConfig.DEFAULT_API_BASE_URL),
+                statusBanner = "Backend endpoint updated"
+            )
+        }
+        fetchCapabilities()
+    }
+
+    fun fetchCapabilities() {
+        viewModelScope.launch {
+            runCatching { api.getCapabilities() }
+                .onSuccess { caps -> _state.update { it.copy(capabilities = caps) } }
+                .onFailure { err -> _state.update { it.copy(errorBanner = "Server unreachable: ${err.message}") } }
+        }
+    }
+
+    fun register(email: String, password: String, displayName: String, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching {
+                api.register(RegisterRequestDto(email.trim(), password, displayName.trim(), _state.value.language))
+            }.onSuccess { res ->
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        statusBanner = res.message,
+                        devAuthTokenHint = res.verificationTokenDevOnly
+                    )
+                }
+                if (res.isVerified) {
+                    login(email, password, onSuccess)
+                } else {
+                    onSuccess()
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(isBusy = false, errorBanner = "Registration failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun verifyEmail(token: String, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching { api.verifyEmail(VerifyEmailRequestDto(token.trim())) }
+                .onSuccess {
+                    _state.update { it.copy(isBusy = false, statusBanner = "Email verified. You can now log in.") }
+                    onSuccess()
+                }
+                .onFailure { err -> _state.update { it.copy(isBusy = false, errorBanner = err.message) } }
+        }
+    }
+
+    fun login(email: String, password: String, onSuccess: () -> Unit) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching {
+                api.login(LoginRequestDto(email.trim(), password, android.os.Build.MODEL))
+            }.onSuccess { tok ->
+                tokenStore.saveSession(tok.accessToken, tok.refreshToken, tok.userId, tok.email, tok.displayName)
+                _state.update { it.copy(isBusy = false, isLoggedIn = true, statusBanner = "Welcome back, ${tok.displayName}") }
+                refreshDashboard()
+                onSuccess()
+            }.onFailure { err ->
+                _state.update { it.copy(isBusy = false, errorBanner = "Sign in failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun requestPasswordReset(email: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching { api.requestPasswordReset(PasswordResetRequestDto(email.trim())) }
+                .onSuccess { obj ->
+                    val token = obj["reset_token_dev_only"]?.toString()?.trim('"')
+                    _state.update {
+                        it.copy(
+                            isBusy = false,
+                            devAuthTokenHint = token,
+                            statusBanner = "Password reset instructions sent."
+                        )
+                    }
+                }
+                .onFailure { err -> _state.update { it.copy(isBusy = false, errorBanner = err.message) } }
+        }
+    }
+
+    fun confirmPasswordReset(token: String, newPass: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching { api.confirmPasswordReset(PasswordResetConfirmDto(token.trim(), newPass)) }
+                .onSuccess {
+                    _state.update { it.copy(isBusy = false, statusBanner = "Password updated successfully.") }
+                    onDone()
+                }
+                .onFailure { err -> _state.update { it.copy(isBusy = false, errorBanner = err.message) } }
+        }
+    }
+
+    fun logout(onDone: () -> Unit) {
+        viewModelScope.launch {
+            runCatching { api.logout(LogoutRequestDto(tokenStore.getRefreshToken())) }
+            tokenStore.clearSession()
+            cacheDao.clearProjects()
+            cacheDao.clearJobs()
+            _state.update { AppUiState(onboardingSeen = it.onboardingSeen, themeMode = it.themeMode, backendBaseUrl = it.backendBaseUrl) }
+            onDone()
+        }
+    }
+
+    fun deleteAccount(onDone: () -> Unit) {
+        viewModelScope.launch {
+            runCatching { api.deleteAccount() }
+            tokenStore.clearSession()
+            cacheDao.clearProjects()
+            cacheDao.clearJobs()
+            _state.update { AppUiState(onboardingSeen = it.onboardingSeen, themeMode = it.themeMode, backendBaseUrl = it.backendBaseUrl) }
+            onDone()
+        }
+    }
+
+    fun refreshDashboard() {
+        viewModelScope.launch {
+            runCatching { api.getMe() }.onSuccess { me -> _state.update { it.copy(userProfile = me) } }
+            runCatching { api.listProjects() }.onSuccess { list ->
+                _state.update { it.copy(projects = list) }
+                cacheDao.upsertProjects(list.map {
+                    CachedProjectEntity(it.id, it.title, it.status, it.targetPlatform, it.aspectRatio, it.activeVersionId, it.updatedAt)
+                })
+            }
+            runCatching { api.listBrandKits() }.onSuccess { kits -> _state.update { it.copy(brandKits = kits) } }
+            runCatching { api.listVoiceProfiles() }.onSuccess { vps -> _state.update { it.copy(voiceProfiles = vps) } }
+            runCatching { api.listPreferences() }.onSuccess { prefs -> _state.update { it.copy(preferences = prefs) } }
+            runCatching { api.listReferenceStyles() }.onSuccess { refs -> _state.update { it.copy(referenceStyles = refs) } }
+            runCatching { api.listGeneratedAssets() }.onSuccess { assets -> _state.update { it.copy(generatedAssets = assets) } }
+            fetchCapabilities()
+        }
+    }
+
+    fun openProject(projectId: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true) }
+            runCatching {
+                val p = api.getProject(projectId)
+                val media = api.listProjectMedia(projectId)
+                val vers = api.listVersions(projectId)
+                val conv = api.getConversation(projectId)
+                val exps = api.listProjectExports(projectId)
+                val jobs = api.listJobs(projectId)
+                val active = jobs.firstOrNull { it.status == "queued" || it.status == "running" }
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        activeProject = p,
+                        projectMedia = media,
+                        projectVersions = vers,
+                        conversation = conv,
+                        exports = exps,
+                        activeJob = active
+                    )
+                }
+                if (active != null) pollJobUntilDone(active.id, projectId)
+            }.onFailure { err ->
+                _state.update { it.copy(isBusy = false, errorBanner = err.message) }
+            }
+        }
+    }
+
+    fun createAndStartAutonomousProject(
+        title: String,
+        platform: String,
+        aspectRatio: String,
+        brandProfileId: String?,
+        items: List<PendingUploadItem>,
+        instruction: String,
+        inputMode: String = "text",
+        multiClipCount: Int? = null,
+        onStarted: (String) -> Unit
+    ) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null, uploadProgress = 0f, uploadStatusText = "Creating project...") }
+            runCatching {
+                val project = api.createProject(
+                    ProjectCreateDto(
+                        title = title.ifBlank { "AI Edit ${System.currentTimeMillis() / 1000}" },
+                        targetPlatform = platform,
+                        aspectRatio = aspectRatio,
+                        brandProfileId = brandProfileId
+                    )
+                )
+                var refMediaId: String? = null
+                items.forEachIndexed { idx, item ->
+                    _state.update { it.copy(uploadStatusText = "Uploading ${item.label} (${idx + 1}/${items.size})") }
+                    val uploaded = uploadManager.uploadMediaResumable(project.id, item.uri, item.mediaType) { frac ->
+                        val overall = (idx + frac) / items.size.coerceAtLeast(1)
+                        _state.update { it.copy(uploadProgress = overall) }
+                    }
+                    if (item.mediaType == "reference_video") {
+                        refMediaId = uploaded.id
+                    }
+                }
+                if (refMediaId != null) {
+                    _state.update { it.copy(uploadStatusText = "Analyzing reference video style...") }
+                    val refJob = api.analyzeReferenceVideo(refMediaId!!, "Project Reference", project.id)
+                    repeat(60) {
+                        val checked = api.getJob(refJob.id)
+                        if (checked.status == "completed" || checked.status == "failed") return@repeat
+                        delay(1000)
+                    }
+                }
+                val jobs = api.startAutonomousEdit(
+                    project.id,
+                    EditInstructionDto(
+                        instruction = instruction,
+                        inputMode = inputMode,
+                        targetPlatform = platform,
+                        aspectRatio = aspectRatio,
+                        brandProfileId = brandProfileId,
+                        multiClipCount = multiClipCount
+                    )
+                )
+                val firstJob = jobs.first()
+                JobMonitorWorker.enqueue(context, firstJob.id, project.id)
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        uploadProgress = null,
+                        uploadStatusText = null,
+                        activeProject = project,
+                        activeJob = firstJob
+                    )
+                }
+                onStarted(project.id)
+                openProject(project.id)
+                pollJobUntilDone(firstJob.id, project.id)
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        uploadProgress = null,
+                        uploadStatusText = null,
+                        errorBanner = "Project failed: ${err.message}"
+                    )
+                }
+            }
+        }
+    }
+
+    fun sendConversationalInstruction(instruction: String, inputMode: String = "text") {
+        val projectId = _state.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching {
+                val jobs = api.startAutonomousEdit(projectId, EditInstructionDto(instruction = instruction, inputMode = inputMode))
+                val job = jobs.first()
+                JobMonitorWorker.enqueue(context, job.id, projectId)
+                _state.update { it.copy(isBusy = false, activeJob = job, voiceTranscriptDraft = "") }
+                pollJobUntilDone(job.id, projectId)
+            }.onFailure { err ->
+                _state.update { it.copy(isBusy = false, errorBanner = err.message) }
+            }
+        }
+    }
+
+    private fun resumeOngoingJobsIfAny() {
+        viewModelScope.launch {
+            runCatching { api.listJobs() }.onSuccess { jobs ->
+                val active = jobs.firstOrNull { it.status == "queued" || it.status == "running" }
+                val activePid = active?.projectId
+                if (active != null && activePid != null) {
+                    _state.update { it.copy(activeJob = active) }
+                    pollJobUntilDone(active.id, activePid)
+                }
+            }
+        }
+    }
+
+    private fun pollJobUntilDone(jobId: String, projectId: String) {
+        viewModelScope.launch {
+            while (true) {
+                val job = runCatching { api.getJob(jobId) }.getOrNull()
+                if (job != null) {
+                    _state.update { it.copy(activeJob = job) }
+                    cacheDao.upsertJob(
+                        ActiveJobEntity(job.id, projectId, job.jobType, job.status, job.currentStage, job.progressPercent, job.stageMessage, System.currentTimeMillis())
+                    )
+                    if (job.status == "completed" || job.status == "failed" || job.status == "cancelled") {
+                        refreshDashboard()
+                        if (_state.value.activeProject?.id == projectId) {
+                            runCatching {
+                                _state.update {
+                                    it.copy(
+                                        activeProject = api.getProject(projectId),
+                                        projectVersions = api.listVersions(projectId),
+                                        conversation = api.getConversation(projectId),
+                                        exports = api.listProjectExports(projectId)
+                                    )
+                                }
+                            }
+                        }
+                        break
+                    }
+                }
+                delay(1200)
+            }
+        }
+    }
+
+    fun cancelActiveJob() {
+        val jobId = _state.value.activeJob?.id ?: return
+        viewModelScope.launch {
+            runCatching { api.cancelJob(jobId) }.onSuccess { j ->
+                _state.update { it.copy(activeJob = j, statusBanner = "Processing cancelled.") }
+            }
+        }
+    }
+
+    fun approveVersion(versionId: String) {
+        val pid = _state.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            runCatching { api.submitFeedback(pid, FeedbackRequestDto(versionId, "approve", 5)) }
+                .onSuccess {
+                    _state.update { it.copy(statusBanner = "Approved! Preferences learned for future edits.") }
+                    openProject(pid)
+                    refreshDashboard()
+                }
+        }
+    }
+
+    fun restoreVersion(versionId: String) {
+        val pid = _state.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            runCatching { api.restoreVersion(pid, versionId) }
+                .onSuccess {
+                    _state.update { it.copy(statusBanner = "Version restored.") }
+                    openProject(pid)
+                }
+        }
+    }
+
+    fun startVoiceRecording() {
+        val ok = voiceRecorder.startRecording()
+        if (ok) {
+            _state.update { it.copy(isRecordingVoice = true, recordedVoiceFile = null, errorBanner = null) }
+        } else {
+            _state.update { it.copy(errorBanner = "Microphone permission or audio device unavailable.") }
+        }
+    }
+
+    fun stopVoiceRecordingAndTranscribe() {
+        viewModelScope.launch {
+            val wav = voiceRecorder.stopRecording()
+            _state.update { it.copy(isRecordingVoice = false, recordedVoiceFile = wav) }
+            if (wav != null) {
+                val part = MultipartBody.Part.createFormData("file", wav.name, wav.asRequestBody("audio/wav".toMediaTypeOrNull()))
+                runCatching { api.transcribeVoiceCommand(part) }
+                    .onSuccess { res ->
+                        _state.update { it.copy(voiceTranscriptDraft = res.transcript, statusBanner = "Detected (${res.detectedLanguage}): edit or send command") }
+                    }
+                    .onFailure { err ->
+                        _state.update { it.copy(errorBanner = "Voice transcription unavailable: ${err.message}. You can type or edit the command directly.") }
+                    }
+            }
+        }
+    }
+
+    fun setVoiceTranscriptDraft(text: String) {
+        _state.update { it.copy(voiceTranscriptDraft = text) }
+    }
+
+    fun createExport(versionId: String, resolution: String, fps: Int, format: String, quality: String, watermark: Boolean) {
+        val pid = _state.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching {
+                val exp = api.createExport(ExportRequestDto(versionId, resolution, fps, format, quality, watermark))
+                _state.update { it.copy(isBusy = false, statusBanner = "Export queued ($resolution ${format.uppercase()})") }
+                repeat(120) {
+                    val refreshed = api.getExport(exp.id)
+                    _state.update { st ->
+                        st.copy(exports = listOf(refreshed) + st.exports.filterNot { it.id == refreshed.id })
+                    }
+                    if (refreshed.status == "completed" || refreshed.status == "failed") return@repeat
+                    delay(1500)
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(isBusy = false, errorBanner = err.message) }
+            }
+        }
+    }
+
+    fun saveAndShareExport(export: ExportDto, share: Boolean, onIntent: (android.content.Intent) -> Unit) {
+        val url = export.downloadUrl ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true) }
+            runCatching {
+                val ext = export.outputFormat
+                val filename = "AVStudio_${export.resolutionLabel}_${System.currentTimeMillis()}.$ext"
+                val file = exportSaver.downloadExportToCache(url, filename)
+                val mime = when (ext) {
+                    "mp3" -> "audio/mpeg"
+                    "wav" -> "audio/wav"
+                    "aac" -> "audio/aac"
+                    "gif" -> "image/gif"
+                    "webm" -> "video/webm"
+                    "mov" -> "video/quicktime"
+                    else -> "video/mp4"
+                }
+                if (share) {
+                    onIntent(exportSaver.buildShareIntent(file, mime))
+                } else {
+                    exportSaver.saveToGallery(file, mime, filename)
+                }
+                _state.update {
+                    it.copy(isBusy = false, statusBanner = if (share) "Ready to share" else "Saved to Gallery/Movies/AV Studio")
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(isBusy = false, errorBanner = "Export save failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun createBrandKit(req: BrandProfileRequestDto, logoUri: Uri?) {
+        viewModelScope.launch {
+            runCatching {
+                val created = api.createBrandKit(req)
+                if (logoUri != null) {
+                    val temp = File(context.cacheDir, "logo_${System.currentTimeMillis()}.png")
+                    context.contentResolver.openInputStream(logoUri)?.use { inp ->
+                        temp.outputStream().use { out -> inp.copyTo(out) }
+                    }
+                    val part = MultipartBody.Part.createFormData("file", temp.name, temp.asRequestBody("image/png".toMediaTypeOrNull()))
+                    api.uploadBrandLogo(created.id, part)
+                    temp.delete()
+                }
+                refreshDashboard()
+                _state.update { it.copy(statusBanner = "Brand Kit '${created.name}' saved.") }
+            }.onFailure { err -> _state.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
+    fun deleteBrandKit(id: String) {
+        viewModelScope.launch {
+            runCatching { api.deleteBrandKit(id) }.onSuccess { refreshDashboard() }
+        }
+    }
+
+    fun createVoiceProfile(name: String, language: String, ownerName: String, consent: Boolean) {
+        viewModelScope.launch {
+            runCatching { api.createVoiceProfile(VoiceProfileCreateDto(name, language, consent, ownerName)) }
+                .onSuccess {
+                    refreshDashboard()
+                    _state.update { it.copy(statusBanner = "Voice profile created.") }
+                }
+                .onFailure { err -> _state.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
+    fun deleteVoiceProfile(id: String) {
+        viewModelScope.launch {
+            runCatching { api.deleteVoiceProfile(id) }.onSuccess {
+                refreshDashboard()
+                _state.update { it.copy(statusBanner = "Voice profile permanently deleted.") }
+            }
+        }
+    }
+
+    fun togglePreference(prefId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            runCatching { api.patchPreference(prefId, PreferencePatchDto(enabled)) }.onSuccess { refreshDashboard() }
+        }
+    }
+
+    fun resetLearnedPreferences() {
+        viewModelScope.launch {
+            runCatching { api.resetPreferences() }.onSuccess {
+                refreshDashboard()
+                _state.update { it.copy(statusBanner = "All learned AI preferences reset.") }
+            }
+        }
+    }
+
+    fun generateAsset(type: String, prompt: String, mood: String?, aspectRatio: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching {
+                api.generateAsset(
+                    GenerateAssetRequestDto(
+                        assetType = type,
+                        prompt = prompt,
+                        projectId = _state.value.activeProject?.id,
+                        aspectRatio = aspectRatio,
+                        mood = mood,
+                        durationSeconds = if (type == "music") 20.0 else if (type == "video") 5.0 else null
+                    )
+                )
+            }.onSuccess { res ->
+                refreshDashboard()
+                val msg = if (res.status == "completed") "Generated ${res.assetType} ready (${res.providerName})." else res.errorMessage
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        statusBanner = if (res.status == "completed") msg else null,
+                        errorBanner = if (res.status != "completed") msg else null
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(isBusy = false, errorBanner = err.message) }
+            }
+        }
+    }
+
+    fun clearLocalCache() {
+        context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+        _state.update { it.copy(statusBanner = "Local temporary cache cleared.") }
+    }
+}

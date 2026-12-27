@@ -1,0 +1,23 @@
+FROM nvidia/cuda:12.4.1-runtime-ubuntu22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3.12 python3-pip ffmpeg libgl1 libglib2.0-0 fonts-noto-core curl \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY pyproject.toml README.md alembic.ini ./
+COPY backend ./backend
+COPY ai-engine ./ai-engine
+COPY video-engine ./video-engine
+COPY audio-engine ./audio-engine
+
+RUN pip3 install --no-cache-dir ".[postgres,asr,audio]"
+
+RUN useradd -m -u 10001 avworker && mkdir -p /app/storage && chown -R avworker:avworker /app
+USER avworker
+
+CMD ["celery", "-A", "av_backend.workers.celery_app:celery_app", "worker", "--loglevel=info", "--concurrency=1"]

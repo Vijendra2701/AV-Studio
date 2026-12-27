@@ -1,0 +1,275 @@
+package com.avstudio.app.features.projects
+
+import android.Manifest
+import android.content.pm.PackageManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import androidx.core.content.ContextCompat
+import com.avstudio.app.AppUiState
+import com.avstudio.app.PendingUploadItem
+import com.avstudio.app.features.home.ProjectRowCard
+import com.avstudio.core.ui.VioletPrimary
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun NewProjectScreen(
+    state: AppUiState,
+    onBack: () -> Unit,
+    onStartVoiceRecord: () -> Unit,
+    onStopVoiceRecord: () -> Unit,
+    onPlayVoicePreview: () -> Unit,
+    onUpdateVoiceDraft: (String) -> Unit,
+    onLaunchProject: (String, String, String, String?, List<PendingUploadItem>, String, String, Int?) -> Unit
+) {
+    val context = LocalContext.current
+    var title by remember { mutableStateOf("") }
+    var platform by remember { mutableStateOf("instagram_reel") }
+    var aspectRatio by remember { mutableStateOf("9:16") }
+    var selectedBrandId by remember { mutableStateOf<String?>(null) }
+    var instruction by remember { mutableStateOf("") }
+    var multiClipCount by remember { mutableStateOf(1) }
+    val pickedItems = remember { mutableStateListOf<PendingUploadItem>() }
+
+    LaunchedEffect(state.voiceTranscriptDraft) {
+        if (state.voiceTranscriptDraft.isNotBlank()) {
+            instruction = state.voiceTranscriptDraft
+        }
+    }
+
+    val mediaPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickMultipleVisualMedia(10)
+    ) { uris ->
+        uris.forEachIndexed { idx, uri ->
+            val mime = context.contentResolver.getType(uri) ?: ""
+            val type = if (mime.startsWith("image/")) "image" else "video"
+            pickedItems.add(PendingUploadItem(uri, type, "${type.uppercase()} ${pickedItems.size + idx + 1}"))
+        }
+    }
+
+    val refPicker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+        if (uri != null) {
+            pickedItems.add(PendingUploadItem(uri, "reference_video", "Reference Video"))
+        }
+    }
+
+    val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            pickedItems.add(PendingUploadItem(uri, "audio", "Audio Track"))
+        }
+    }
+
+    val micPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) onStartVoiceRecord()
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("New Autonomous Project") },
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } }
+            )
+        }
+    ) { padding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .padding(16.dp)
+                .verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            OutlinedTextField(
+                value = title,
+                onValueChange = { title = it },
+                label = { Text("Project Title (optional)") },
+                modifier = Modifier.fillMaxWidth(),
+                singleLine = true
+            )
+
+            Text("1. Upload Media", style = MaterialTheme.typography.titleMedium)
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { mediaPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)) },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.VideoCall, null)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Videos/Photos")
+                }
+                OutlinedButton(onClick = { audioPicker.launch(arrayOf("audio/*")) }, modifier = Modifier.weight(1f)) {
+                    Icon(Icons.Default.AudioFile, null)
+                    Spacer(Modifier.width(4.dp))
+                    Text("Audio")
+                }
+            }
+            OutlinedButton(
+                onClick = { refPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) },
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Icon(Icons.Default.Style, null)
+                Spacer(Modifier.width(6.dp))
+                Text("Add Reference Video (Optional Style Clone)")
+            }
+
+            if (pickedItems.isNotEmpty()) {
+                Card(modifier = Modifier.fillMaxWidth()) {
+                    Column(modifier = Modifier.padding(12.dp)) {
+                        pickedItems.forEachIndexed { idx, item ->
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                Text("${item.label} (${item.mediaType})", style = MaterialTheme.typography.bodyMedium)
+                                IconButton(onClick = { pickedItems.removeAt(idx) }) { Icon(Icons.Default.Delete, "Remove") }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Text("2. Platform & Aspect Ratio", style = MaterialTheme.typography.titleMedium)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf("9:16", "16:9", "1:1", "4:5", "21:9").forEach { ar ->
+                    FilterChip(selected = aspectRatio == ar, onClick = { aspectRatio = ar }, label = { Text(ar) })
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                listOf("instagram_reel" to "Reels", "youtube_shorts" to "Shorts", "youtube_video" to "YouTube", "product_ad" to "Product Ad").forEach { (k, v) ->
+                    FilterChip(selected = platform == k, onClick = { platform = k }, label = { Text(v) })
+                }
+            }
+
+            if (state.brandKits.isNotEmpty()) {
+                Text("Brand Kit", style = MaterialTheme.typography.titleMedium)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilterChip(selected = selectedBrandId == null, onClick = { selectedBrandId = null }, label = { Text("None") })
+                    state.brandKits.forEach { kit ->
+                        FilterChip(selected = selectedBrandId == kit.id, onClick = { selectedBrandId = kit.id }, label = { Text(kit.name) })
+                    }
+                }
+            }
+
+            Text("3. Editing Instructions (English, Hindi, or Hinglish)", style = MaterialTheme.typography.titleMedium)
+            OutlinedTextField(
+                value = instruction,
+                onValueChange = {
+                    instruction = it
+                    onUpdateVoiceDraft(it)
+                },
+                label = { Text("e.g., Create a 30-second cinematic reel and keep my original voice same") },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp),
+                maxLines = 5
+            )
+
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FilledTonalButton(onClick = {
+                    if (state.isRecordingVoice) {
+                        onStopVoiceRecord()
+                    } else {
+                        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                        if (granted) onStartVoiceRecord() else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                }) {
+                    Icon(if (state.isRecordingVoice) Icons.Default.Stop else Icons.Default.Mic, null)
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (state.isRecordingVoice) "Stop Recording" else "Voice Command")
+                }
+
+                if (state.recordedVoiceFile != null && !state.isRecordingVoice) {
+                    OutlinedButton(onClick = onPlayVoicePreview) {
+                        Icon(Icons.Default.PlayArrow, null)
+                        Text("Preview Voice")
+                    }
+                }
+            }
+
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                Text("Short Clips to Generate: $multiClipCount", style = MaterialTheme.typography.bodyMedium)
+                Row {
+                    IconButton(onClick = { if (multiClipCount > 1) multiClipCount-- }) { Icon(Icons.Default.Remove, null) }
+                    IconButton(onClick = { if (multiClipCount < 5) multiClipCount++ }) { Icon(Icons.Default.Add, null) }
+                }
+            }
+
+            if (state.uploadProgress != null) {
+                LinearProgressIndicator(progress = { state.uploadProgress }, modifier = Modifier.fillMaxWidth())
+                Text(state.uploadStatusText ?: "Uploading...", style = MaterialTheme.typography.labelMedium)
+            }
+
+            if (state.errorBanner != null) {
+                Text(state.errorBanner, color = MaterialTheme.colorScheme.error)
+            }
+
+            Button(
+                onClick = {
+                    onLaunchProject(
+                        title,
+                        platform,
+                        aspectRatio,
+                        selectedBrandId,
+                        pickedItems.toList(),
+                        instruction.ifBlank { "Create a professional engaging video and preserve my original voice" },
+                        if (state.recordedVoiceFile != null) "voice" else "text",
+                        if (multiClipCount > 1) multiClipCount else null
+                    )
+                },
+                enabled = !state.isBusy && pickedItems.isNotEmpty(),
+                modifier = Modifier.fillMaxWidth().height(54.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = VioletPrimary)
+            ) {
+                Icon(Icons.Default.AutoAwesome, null)
+                Spacer(Modifier.width(8.dp))
+                Text("Start Autonomous AI Editing")
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ProjectHistoryScreen(
+    state: AppUiState,
+    onBack: () -> Unit,
+    onOpenProject: (String) -> Unit
+) {
+    var filter by remember { mutableStateOf("all") }
+    val filtered = remember(state.projects, filter) {
+        if (filter == "all") state.projects else state.projects.filter { it.status == filter }
+    }
+
+    Scaffold(
+        topBar = {
+            TopAppBar(
+                title = { Text("Project History") },
+                navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } }
+            )
+        }
+    ) { padding ->
+        Column(modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                listOf("all" to "All", "processing" to "Active", "completed" to "Done", "failed" to "Failed", "draft" to "Drafts").forEach { (k, lbl) ->
+                    FilterChip(selected = filter == k, onClick = { filter = k }, label = { Text(lbl) })
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                items(filtered) { p ->
+                    ProjectRowCard(p) { onOpenProject(p.id) }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,83 @@
+[build-system]
+requires = ["setuptools>=69.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "av-studio"
+version = "1.0.0"
+description = "AV Studio autonomous AI video editing backend and processing engines"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.30.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.5.0",
+    "email-validator>=2.2.0",
+    "sqlalchemy[asyncio]>=2.0.35",
+    "greenlet>=3.1.0",
+    "alembic>=1.13.3",
+    "aiosqlite>=0.20.0",
+    "argon2-cffi>=23.1.0",
+    "pyjwt>=2.9.0",
+    "python-multipart>=0.0.12",
+    "httpx>=0.27.2",
+    "aiofiles>=24.1.0",
+    "pillow>=10.4.0",
+    "numpy>=1.26.4,<2.2",
+    "opencv-python>=4.10.0.84,<4.12",
+    "scenedetect>=0.6.4,<0.7",
+    "celery>=5.4.0",
+    "redis>=5.1.0",
+    "boto3>=1.35.0",
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[project.optional-dependencies]
+postgres = ["psycopg[binary]>=3.2.0"]
+asr = ["faster-whisper>=1.0.3"]
+audio = ["scipy>=1.14.0", "soundfile>=0.12.1"]
+tracking = ["mediapipe>=0.10.14"]
+
+[tool.setuptools]
+package-dir = { "av_backend" = "backend", "av_ai" = "ai-engine", "av_video" = "video-engine", "av_audio" = "audio-engine" }
+packages = [
+    "av_backend",
+    "av_backend.api",
+    "av_backend.authentication",
+    "av_backend.database",
+    "av_backend.schemas",
+    "av_backend.security",
+    "av_backend.services",
+    "av_backend.workers",
+    "av_ai",
+    "av_ai.agents",
+    "av_ai.memory",
+    "av_ai.models",
+    "av_ai.orchestrator",
+    "av_ai.planning",
+    "av_ai.providers",
+    "av_ai.validation",
+    "av_video",
+    "av_video.analysis",
+    "av_video.effects",
+    "av_video.quality_checks",
+    "av_video.rendering",
+    "av_video.subtitles",
+    "av_video.transitions",
+    "av_audio",
+    "av_audio.analysis",
+    "av_audio.enhancement",
+    "av_audio.mixing",
+    "av_audio.music",
+    "av_audio.voice_conversion",
+    "av_audio.voice_preservation",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["backend/tests"]
+pythonpath = ["."]

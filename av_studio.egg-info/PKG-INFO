@@ -1,0 +1,76 @@
+Metadata-Version: 2.4
+Name: av-studio
+Version: 1.0.0
+Summary: AV Studio autonomous AI video editing backend and processing engines
+License-Expression: Apache-2.0
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: fastapi>=0.115.0
+Requires-Dist: uvicorn[standard]>=0.30.0
+Requires-Dist: pydantic>=2.9.0
+Requires-Dist: pydantic-settings>=2.5.0
+Requires-Dist: email-validator>=2.2.0
+Requires-Dist: sqlalchemy[asyncio]>=2.0.35
+Requires-Dist: greenlet>=3.1.0
+Requires-Dist: alembic>=1.13.3
+Requires-Dist: aiosqlite>=0.20.0
+Requires-Dist: argon2-cffi>=23.1.0
+Requires-Dist: pyjwt>=2.9.0
+Requires-Dist: python-multipart>=0.0.12
+Requires-Dist: httpx>=0.27.2
+Requires-Dist: aiofiles>=24.1.0
+Requires-Dist: pillow>=10.4.0
+Requires-Dist: numpy<2.2,>=1.26.4
+Requires-Dist: opencv-python<4.12,>=4.10.0.84
+Requires-Dist: scenedetect<0.7,>=0.6.4
+Requires-Dist: celery>=5.4.0
+Requires-Dist: redis>=5.1.0
+Requires-Dist: boto3>=1.35.0
+Requires-Dist: pytest>=8.3.0
+Requires-Dist: pytest-asyncio>=0.24.0
+Provides-Extra: postgres
+Requires-Dist: psycopg[binary]>=3.2.0; extra == "postgres"
+Provides-Extra: asr
+Requires-Dist: faster-whisper>=1.0.3; extra == "asr"
+Provides-Extra: audio
+Requires-Dist: scipy>=1.14.0; extra == "audio"
+Requires-Dist: soundfile>=0.12.1; extra == "audio"
+Provides-Extra: tracking
+Requires-Dist: mediapipe>=0.10.14; extra == "tracking"
+
+# AV Studio — Autonomous AI Video Editing Application
+
+AV Studio is a production-oriented, privacy-first autonomous AI video editing monorepo featuring a native **Android** application (Kotlin + Jetpack Compose + Material 3 + Media3) and a self-hostable **Python FastAPI** backend orchestrating specialized AI, video, and audio processing engines.
+
+## Core Capabilities
+
+- **Fully Autonomous Workflow**: Upload media → Provide text or voice instructions (English / Hindi / Hinglish / Multilingual) → AI Analysis → Creative Planning → Validated JSON Plan → Actual FFmpeg/Media3 Rendering → Automated QA & Bounded Self-Correction → Preview → Conversational Revision → Export up to 4K.
+- **Original Voice Preservation**: Speaker voice, identity, pitch, accent, and dialogue timing are strictly preserved by default unless explicitly requested otherwise, with bit-exact restoration.
+- **No Fake AI or Simulated Rendering**: All edits execute through an allowlisted tool registry over FFmpeg, FFprobe, OpenCV, PySceneDetect, and Android Media3. Generative AI workers use explicit provider adapters and transparently report unavailability when an external GPU worker is unconfigured.
+- **Free & Open-Source Stack**: No mandatory paid APIs, no forced watermarks, and complete user ownership of projects, brand kits, voice profiles, and learned preferences.
+
+## Project Structure
+
+- `android/` — Multi-module native Android app (`standard` -> `AV-Studio.apk` / `AV-Studio.aab`, `lite` -> `AV-Studio-Lite.apk`)
+- `backend/` — FastAPI API, Argon2id + JWT auth, SQLAlchemy + Alembic migrations, chunked uploads, async job worker, security controls
+- `ai-engine/` — Central AI orchestrator, 9 specialized agents, JSON plan schema & validator, pluggable LLM/VLM/ASR/GenAI adapters, preference memory
+- `video-engine/` — Shot/quality/face analysis, allowlisted FFmpeg filtergraph compiler, transitions, color grading, keyframes, ASS/SRT/VTT subtitles, automated QA
+- `audio-engine/` — Audio diagnostics, EBU R128 loudness & restoration, voice preservation guard, reversible pitch/tempo transforms, ducking mixer, procedural BGM
+- `infrastructure/` — Dockerfiles (`Dockerfile.backend`, `Dockerfile.worker-gpu`), `docker-compose.yml`, Nginx HTTPS proxy
+- `scripts/` — Portable toolchain bootstrap, backend runner, test runner, APK/AAB builder
+- `docs/` — Architecture, installation, AI model setup, API docs, security, troubleshooting, and verification reports
+- `LICENSES/` — Third-party software & AI model license audit
+
+## Documentation
+
+- [Implementation Plan](docs/IMPLEMENTATION_PLAN.md)
+- [Android Installation Guide](docs/ANDROID_INSTALLATION.md)
+- [Backend Installation Guide](docs/BACKEND_INSTALLATION.md)
+- [AI Model Configuration](docs/AI_MODEL_CONFIGURATION.md)
+- [Hardware Requirements](docs/HARDWARE_REQUIREMENTS.md)
+- [Deployment & Backup Guide](docs/DEPLOYMENT_GUIDE.md)
+- [API Documentation](docs/API_DOCUMENTATION.md)
+- [User Guide](docs/USER_GUIDE.md)
+- [Security Documentation](docs/SECURITY.md)
+- [Troubleshooting Guide](docs/TROUBLESHOOTING.md)
+- [Third-Party License Inventory](LICENSES/THIRD_PARTY_LICENSES.md)

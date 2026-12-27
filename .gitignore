@@ -1,0 +1,40 @@
+# Local environment and secrets
+.env
+.env.local
+.env.*.local
+*.pem
+*.key
+*.jks
+*.keystore
+keystore.properties
+
+# Local portable toolchain & caches (8 GB RAM workspace setup)
+.tools/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local backend storage & dev database
+backend/storage/
+backend/*.db
+backend/*.sqlite*
+*.log
+
+# Android / Gradle build outputs
+android/.gradle/
+android/local.properties
+android/**/build/
+android/app/release/
+*.apk
+*.aab
+!releases/.gitkeep
+
+# Temporary media and test artifacts
+tmp/
+*.tmp
+test-assets/outputs/

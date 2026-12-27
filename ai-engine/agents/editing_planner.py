@@ -1,0 +1,344 @@
+"""4.5 Editing Planner Agent — Highlight selection, structured plan generation, and conversational revision diffing."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from av_ai.agents.command_understanding import ParsedCommandIntent
+from av_ai.agents.creative_director import CreativeDirection, resolve_dimensions
+from av_audio.voice_preservation.guard import enforce_voice_preservation
+from av_backend.schemas.editing_plan import (
+    BackgroundMusicOperation,
+    ColorGradeOperation,
+    EditingPlanSchema,
+    ExportSpec,
+    GenerateSubtitlesOperation,
+    KeyframeAnimationOperation,
+    LogoOverlayOperation,
+    TextOverlayOperation,
+    TransformOperation,
+    TransitionOperation,
+    TrimOperation,
+    VideoEnhancementOperation,
+    VoicePreservationPolicy,
+)
+
+
+def _select_highlight_clips(
+    media_items: list[dict[str, Any]],
+    intent: ParsedCommandIntent,
+    direction: CreativeDirection,
+) -> list[TrimOperation]:
+    """Select optimal non-black, non-duplicate highlight segments matching target duration."""
+    clips: list[TrimOperation] = []
+    target_total = intent.target_duration_seconds
+    speed = intent.speed_multiplier or 1.0
+
+    # Handle images and videos cleanly
+    video_items = [m for m in media_items if m["media_type"] == "video"]
+    image_items = [m for m in media_items if m["media_type"] == "image"]
+
+    if not video_items and image_items:
+        per_img_dur = max(2.5, (target_total or (len(image_items) * 3.5)) / max(1, len(image_items)))
+        for img in image_items:
+            clips.append(TrimOperation(source_id=img["id"], start_seconds=0.0, end_seconds=round(per_img_dur, 2)))
+        return clips
+
+    candidates: list[tuple[float, str, float, float]] = []
+    for item in video_items:
+        dur = float(item.get("duration_seconds") or 0.0)
+        if dur <= 0.2:
+            continue
+        start_floor = min(max(0.0, intent.remove_first_seconds or 0.0), max(0.0, dur - 0.5))
+        end_ceil = max(start_floor + 0.4, dur - (intent.remove_last_seconds or 0.0))
+
+        scenes = item.get("analysis_json", {}).get("scenes", [])
+        if scenes and len(scenes) > 1 and target_total:
+            for sc in scenes:
+                if sc.get("is_black_frame") or sc.get("is_duplicate"):
+                    continue
+                s0 = max(start_floor, float(sc.get("start_seconds", 0.0)))
+                s1 = min(end_ceil, float(sc.get("end_seconds", dur)))
+                if s1 - s0 >= 0.8:
+                    candidates.append((float(sc.get("highlight_score", 0.5)), item["id"], round(s0, 3), round(s1, 3)))
+        else:
+            candidates.append((0.8, item["id"], round(start_floor, 3), round(end_ceil, 3)))
+
+    if not candidates and video_items:
+        first = video_items[0]
+        d = max(1.0, float(first.get("duration_seconds") or 5.0))
+        candidates.append((0.5, first["id"], 0.0, d))
+
+    # Rank scenes by highlight score, then preserve chronological order for selected clips
+    if target_total and len(candidates) > 1:
+        ranked = sorted(candidates, key=lambda c: c[0], reverse=True)
+        chosen: list[tuple[str, float, float]] = []
+        accum = 0.0
+        for _, sid, s0, s1 in ranked:
+            if accum >= target_total:
+                break
+            take = min(s1 - s0, (target_total - accum) * speed)
+            if take >= 0.6:
+                chosen.append((sid, s0, round(s0 + take, 3)))
+                accum += take / speed
+        # Sort back by source order & start time
+        id_order = {m["id"]: idx for idx, m in enumerate(video_items)}
+        chosen.sort(key=lambda x: (id_order.get(x[0], 0), x[1]))
+        for sid, s0, s1 in chosen:
+            clips.append(TrimOperation(source_id=sid, start_seconds=s0, end_seconds=s1, speed=speed, reverse=intent.reverse_playback))
+    else:
+        for _, sid, s0, s1 in candidates:
+            if target_total:
+                s1 = min(s1, s0 + target_total * speed)
+            if s1 > s0 + 0.3:
+                clips.append(TrimOperation(source_id=sid, start_seconds=s0, end_seconds=round(s1, 3), speed=speed, reverse=intent.reverse_playback))
+
+    # Append images as B-roll/outro slides if mixed media provided
+    for img in image_items[:4]:
+        clips.append(TrimOperation(source_id=img["id"], start_seconds=0.0, end_seconds=3.0))
+
+    return clips
+
+
+def build_editing_plan(
+    project_id: str,
+    intent: ParsedCommandIntent,
+    direction: CreativeDirection,
+    media_items: list[dict[str, Any]],
+    brand_profile: dict[str, Any] | None = None,
+    prior_plan: EditingPlanSchema | None = None,
+    ancestor_plan: EditingPlanSchema | None = None,
+) -> tuple[EditingPlanSchema, str]:
+    """
+    Create a new EditingPlanSchema OR incrementally patch prior_plan for conversational revisions.
+    Returns (validated_plan, human_change_summary).
+    """
+    # Conversational Incremental Revision Path (preserves unaffected edits!)
+    if prior_plan is not None and intent.is_revision:
+        plan = prior_plan.model_copy(deep=True)
+        plan.instruction = intent.raw_instruction
+        plan.detected_language = intent.detected_language
+
+        if intent.revision_scope == "music_only":
+            found_music = False
+            for op in plan.operations:
+                if isinstance(op, BackgroundMusicOperation):
+                    found_music = True
+                    if intent.music_volume_delta == "softer":
+                        op.volume = round(max(0.04, op.volume * 0.5), 3)
+                    elif intent.music_volume_delta == "louder":
+                        op.volume = round(min(0.65, max(0.22, op.volume * 1.6)), 3)
+                    elif intent.music_volume_delta == "mute":
+                        op.volume = 0.0
+            if intent.music_volume_delta == "mute":
+                plan.operations = [op for op in plan.operations if not isinstance(op, BackgroundMusicOperation)]
+                summary = "Removed background music while preserving all video, voice, and subtitle edits."
+            elif not found_music and intent.music_requested:
+                plan.operations.append(BackgroundMusicOperation(mood=direction.music_mood, volume=direction.music_volume))
+                summary = "Added background music while keeping all existing video edits unchanged."
+            else:
+                summary = "Adjusted background music volume only; video timeline, color, and original voice remain unchanged."
+            return enforce_voice_preservation(plan), summary
+
+        if intent.revision_scope == "intro_only":
+            for op in plan.operations:
+                if isinstance(op, TrimOperation):
+                    span = op.end_seconds - op.start_seconds
+                    if span > 3.0:
+                        cut = min(intent.shorten_intro_seconds or 2.0, span - 1.5)
+                        op.start_seconds = round(op.start_seconds + cut, 3)
+                    break
+            for op in plan.operations:
+                if isinstance(op, TextOverlayOperation) and op.role in {"intro_hook", "title"}:
+                    op.end_seconds = max(op.start_seconds + 1.0, op.end_seconds - 1.5)
+            return enforce_voice_preservation(plan), "Shortened opening introduction while preserving the rest of the edit."
+
+        if intent.revision_scope == "color_restore" and ancestor_plan is not None:
+            prior_colors = [op for op in ancestor_plan.operations if isinstance(op, ColorGradeOperation)]
+            plan.operations = [op for op in plan.operations if not isinstance(op, ColorGradeOperation)]
+            plan.operations.extend(prior_colors)
+            return enforce_voice_preservation(plan), "Restored previous color grading settings."
+
+        if intent.revision_scope == "export_only" and intent.export_resolution:
+            plan.resolution = resolve_dimensions(plan.aspect_ratio, intent.export_resolution)
+            return enforce_voice_preservation(plan), f"Prepared existing approved edit for {intent.export_resolution.upper()} rendering."
+
+        if intent.revision_scope == "voice_only" and intent.restore_original_voice:
+            plan.voice_policy.restore_original_voice = True
+            plan.voice_policy.voice_modification_requested = False
+            return enforce_voice_preservation(plan), "Restored unmodified original speaker audio."
+
+        # General revision on top of prior plan (e.g. pitch adjustment, subtitles added, noise removal)
+        if intent.voice_modification_requested:
+            plan.voice_policy.voice_modification_requested = True
+            plan.voice_policy.restore_original_voice = False
+            if abs(intent.pitch_semitones) > 0.01:
+                plan.voice_policy.pitch_semitones = intent.pitch_semitones
+            if abs(intent.tempo_factor - 1.0) > 0.01:
+                plan.voice_policy.tempo_factor = intent.tempo_factor
+        if intent.voice_clarity_boost:
+            plan.voice_policy.voice_clarity_boost = True
+            plan.voice_policy.eq_preset = intent.voice_eq_preset or "broadcast_pro"
+        if intent.noise_reduction:
+            plan.voice_policy.noise_reduction = True
+        if intent.echo_reduction:
+            plan.voice_policy.echo_reduction = True
+        if intent.subtitles_requested and not any(isinstance(op, GenerateSubtitlesOperation) for op in plan.operations):
+            plan.operations.append(
+                GenerateSubtitlesOperation(
+                    language=intent.subtitle_language or "auto",
+                    style=direction.subtitle_style if direction.subtitle_style in {"clean_modern", "karaoke_highlight", "word_pop", "minimal_cinema", "brand"} else "clean_modern",
+                )
+            )
+        if intent.color_preset:
+            plan.operations = [op for op in plan.operations if not isinstance(op, ColorGradeOperation)]
+            plan.operations.append(ColorGradeOperation(preset=intent.color_preset))
+        if intent.remove_first_seconds:
+            for op in plan.operations:
+                if isinstance(op, TrimOperation):
+                    op.start_seconds = round(min(op.end_seconds - 0.5, op.start_seconds + intent.remove_first_seconds), 3)
+                    break
+        return enforce_voice_preservation(plan), "Updated existing editing plan based on conversational instructions."
+
+    # Fresh Autonomous Editing Plan Construction
+    res_label = intent.export_resolution or "1080p"
+    resolution = resolve_dimensions(direction.aspect_ratio, res_label)
+
+    # Check if native resolution of source should adjust upscaling tag
+    max_src_w = max((m.get("width") or 0 for m in media_items), default=0)
+    if max_src_w and resolution.width > max_src_w:
+        resolution.upscale_method = "lanczos"
+
+    clips = _select_highlight_clips(media_items, intent, direction)
+    operations: list[Any] = list(clips)
+
+    if direction.smart_reframe or direction.stabilize:
+        operations.append(
+            TransformOperation(
+                smart_reframe_face_track=direction.smart_reframe,
+                stabilize=direction.stabilize,
+            )
+        )
+
+    if len(clips) > 1:
+        for idx in range(len(clips) - 1):
+            operations.append(
+                TransitionOperation(
+                    style=direction.transition_style,
+                    duration_seconds=direction.transition_duration,
+                    between_clip_index=idx,
+                )
+            )
+
+    if direction.denoise_video or direction.low_light_boost or intent.background_blur:
+        operations.append(
+            VideoEnhancementOperation(
+                denoise=direction.denoise_video,
+                sharpen=0.35 if direction.denoise_video else 0.0,
+                low_light_boost=direction.low_light_boost,
+                background_blur=intent.background_blur,
+            )
+        )
+
+    if direction.color_preset != "none":
+        operations.append(ColorGradeOperation(preset=direction.color_preset))
+
+    if any(m["media_type"] == "image" for m in media_items):
+        operations.append(KeyframeAnimationOperation(effect="ken_burns_zoom_in"))
+
+    if direction.use_subtitles:
+        brand_accent = (brand_profile or {}).get("accent_color", "#A78BFA")
+        brand_font = (brand_profile or {}).get("font_family", "Noto Sans")
+        operations.append(
+            GenerateSubtitlesOperation(
+                language=intent.subtitle_language or "auto",
+                style=direction.subtitle_style if direction.subtitle_style in {"clean_modern", "karaoke_highlight", "word_pop", "minimal_cinema", "brand"} else "clean_modern",
+                font_family=brand_font,
+                highlight_color=brand_accent,
+            )
+        )
+
+    if intent.intro_hook_text:
+        operations.append(
+            TextOverlayOperation(
+                role="intro_hook",
+                text=intent.intro_hook_text,
+                start_seconds=0.2,
+                end_seconds=3.0,
+                position="top_center",
+            )
+        )
+    if intent.cta_text or (brand_profile and brand_profile.get("tagline")):
+        cta = intent.cta_text or brand_profile["tagline"]
+        total_est = sum(c.end_seconds - c.start_seconds for c in clips)
+        if total_est > 4.0:
+            operations.append(
+                TextOverlayOperation(
+                    role="cta",
+                    text=str(cta)[:120],
+                    start_seconds=max(0.5, total_est - 3.2),
+                    end_seconds=total_est - 0.2,
+                    position="bottom_third",
+                    background_color=(brand_profile or {}).get("secondary_color", "#09090BCC"),
+                )
+            )
+
+    if brand_profile and brand_profile.get("logo_storage_key") and brand_profile.get("watermark_enabled"):
+        operations.append(
+            LogoOverlayOperation(
+                asset_storage_key=brand_profile["logo_storage_key"],
+                position=brand_profile.get("watermark_position", "top_right"),
+                opacity=float(brand_profile.get("watermark_opacity", 0.75)),
+            )
+        )
+
+    # Music: attach uploaded audio track or authorized procedural/library track if music requested or cinematic reel
+    uploaded_audio = [m for m in media_items if m["media_type"] == "audio"]
+    if uploaded_audio and intent.music_volume_delta != "mute":
+        operations.append(
+            BackgroundMusicOperation(
+                source="uploaded_audio",
+                source_id=uploaded_audio[0]["id"],
+                mood=direction.music_mood,
+                volume=direction.music_volume,
+                duck_under_speech=True,
+            )
+        )
+    elif (intent.music_requested or direction.creative_style in {"premium_cinematic", "product_commercial"}) and intent.music_volume_delta != "mute":
+        operations.append(
+            BackgroundMusicOperation(
+                source="authorized_library",
+                mood=direction.music_mood,
+                volume=direction.music_volume,
+                duck_under_speech=True,
+            )
+        )
+
+    voice_policy = VoicePreservationPolicy(
+        preserve_original_voice=not intent.voice_modification_requested or intent.preserve_original_voice,
+        voice_modification_requested=intent.voice_modification_requested,
+        restore_original_voice=intent.restore_original_voice,
+        pitch_semitones=intent.pitch_semitones,
+        tempo_factor=intent.tempo_factor,
+        voice_clarity_boost=intent.voice_clarity_boost,
+        noise_reduction=intent.noise_reduction,
+        echo_reduction=intent.echo_reduction,
+        eq_preset=intent.voice_eq_preset or "none",
+    )
+
+    plan = EditingPlanSchema(
+        project_id=project_id,
+        instruction=intent.raw_instruction,
+        detected_language=intent.detected_language,
+        creative_style=direction.creative_style,
+        target_platform=direction.target_platform,
+        target_duration_seconds=intent.target_duration_seconds,
+        aspect_ratio=direction.aspect_ratio if direction.aspect_ratio in {"9:16", "16:9", "1:1", "4:5", "4:3", "21:9", "custom"} else "9:16",
+        resolution=resolution,
+        preserve_original_media=True,
+        preserve_original_voice=True,
+        voice_policy=voice_policy,
+        operations=operations,
+        export=ExportSpec(),
+    )
+    return enforce_voice_preservation(plan), f"Created {direction.creative_style} {direction.aspect_ratio} edit plan."
