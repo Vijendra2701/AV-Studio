@@ -13,7 +13,11 @@ from pathlib import Path
 
 import modal
 
-ROOT = Path(__file__).resolve().parents[2]
+# Modal imports the deployed entrypoint from a shallow runtime mount. The
+# image already contains the source tree at /opt/avstudio; only the deploy
+# client needs to resolve the GitHub checkout relative to this script.
+IMAGE_ROOT = Path("/opt/avstudio")
+ROOT = IMAGE_ROOT if (IMAGE_ROOT / "pyproject.toml").is_file() else Path(__file__).resolve().parents[2]
 DATA = "/av-data"
 app = modal.App("av-studio")
 volume = modal.Volume.from_name("av-studio-data", create_if_missing=True)
