@@ -1,0 +1,52 @@
+name: AV Studio Modal deployment (free CPU)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: avstudio-modal-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'Vijendra2701/AV-Studio' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+      MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install verified Modal SDK
+        run: python -m pip install 'modal==1.7.1'
+      - name: Deploy existing AV Studio backend
+        run: modal deploy infrastructure/cloud/modal_app.py
+      - name: Verify HTTPS backend
+        run: |
+          python - <<'PY'
+          import json, time, urllib.request
+          from modal import Cls
+          endpoint = Cls.from_name("av-studio", "AVStudio")().web.get_web_url()
+          if not endpoint.startswith("https://"):
+              raise SystemExit("Modal did not return an HTTPS endpoint")
+          for attempt in range(5):
+              try:
+                  with urllib.request.urlopen(endpoint + "/api/v1/system/health", timeout=90) as response:
+                      health = json.load(response)
+                  assert health["status"] == "ok" and health["environment"] == "production", health
+                  print("AV Studio HTTPS API:", endpoint)
+                  with open(__import__("os").environ["GITHUB_STEP_SUMMARY"], "a") as file:
+                      file.write("Verified backend: " + endpoint + "\\n")
+                  break
+              except Exception as exc:
+                  if attempt == 4:
+                      raise
+                  print("Waiting for cold start:", type(exc).__name__)
+                  time.sleep(5)
+          PY
