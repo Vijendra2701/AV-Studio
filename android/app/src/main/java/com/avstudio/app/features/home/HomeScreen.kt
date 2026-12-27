@@ -39,7 +39,7 @@ fun HomeScreen(
             TopAppBar(
                 title = {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = VioletPrimary)
+                        androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(com.avstudio.app.R.drawable.av_icon), null, Modifier.size(36.dp))
                         Spacer(Modifier.width(8.dp))
                         Column {
                             Text("AV Studio", style = MaterialTheme.typography.titleMedium)

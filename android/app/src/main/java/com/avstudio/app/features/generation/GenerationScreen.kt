@@ -1,6 +1,11 @@
 package com.avstudio.app.features.generation
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -22,11 +27,13 @@ fun GenerationScreen(
     onBack: () -> Unit,
     onGenerate: (String, String, String?, String) -> Unit
 ) {
-    var selectedType by remember { mutableStateOf(initialTab) }
-    var prompt by remember { mutableStateOf("") }
-    var mood by remember { mutableStateOf("cinematic") }
-    var aspectRatio by remember { mutableStateOf("9:16") }
+    var selectedType by rememberSaveable { mutableStateOf(initialTab) }
+    var prompt by rememberSaveable { mutableStateOf("") }
+    var mood by rememberSaveable { mutableStateOf("cinematic") }
+    var aspectRatio by rememberSaveable { mutableStateOf("9:16") }
 
+    val context = LocalContext.current
+    val focus = LocalFocusManager.current
     Scaffold(
         topBar = {
             TopAppBar(
@@ -35,14 +42,17 @@ fun GenerationScreen(
             )
         }
     ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                listOf("image" to "Image", "video" to "Video", "music" to "Music", "voice" to "Voice").forEachIndexed { idx, (k, label) ->
-                    SegmentedButton(
+        LazyColumn(modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding(),
+            contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            item {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("image" to "Image", "video" to "Video", "music" to "Music", "voice" to "Voice").forEach { (k, label) ->
+                    FilterChip(
                         selected = selectedType == k,
                         onClick = { selectedType = k },
-                        shape = SegmentedButtonDefaults.itemShape(index = idx, count = 4)
-                    ) { Text(label) }
+                        label = { Text(label) }
+                    )
                 }
             }
 
@@ -51,25 +61,29 @@ fun GenerationScreen(
                 onValueChange = { prompt = it },
                 label = { Text("Describe the $selectedType to generate") },
                 modifier = Modifier.fillMaxWidth(),
-                minLines = 2
+                minLines = 2, maxLines = 5
             )
 
             if (selectedType == "music") {
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf("cinematic", "corporate", "ambient", "energetic", "relaxing").forEach { m ->
                         FilterChip(selected = mood == m, onClick = { mood = m }, label = { Text(m) })
                     }
                 }
             } else if (selectedType in listOf("image", "video")) {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     listOf("9:16", "16:9", "1:1").forEach { ar ->
                         FilterChip(selected = aspectRatio == ar, onClick = { aspectRatio = ar }, label = { Text(ar) })
                     }
                 }
             }
 
+            if (selectedType in listOf("image", "video")) {
+                Text(if (state.isBusy) "Generating on CPU. This may take several minutes."
+                    else "CPU preview • Images or 5-second low-frame-rate videos. English prompts work best.")
+            }
             Button(
-                onClick = { onGenerate(selectedType, prompt, if (selectedType == "music") mood else null, aspectRatio) },
+                onClick = { focus.clearFocus(); onGenerate(selectedType, prompt, if (selectedType == "music") mood else null, aspectRatio) },
                 enabled = prompt.isNotBlank() && !state.isBusy,
                 modifier = Modifier.fillMaxWidth().height(50.dp),
                 shape = RoundedCornerShape(12.dp)
@@ -88,8 +102,9 @@ fun GenerationScreen(
             }
 
             Text("Generated Assets", style = MaterialTheme.typography.titleMedium)
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.weight(1f)) {
-                items(state.generatedAssets) { asset ->
+            }
+            }
+                items(state.generatedAssets, key = { it.id }) { asset ->
                     ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
                         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text("${asset.assetType.uppercase()} • ${asset.providerName} (${asset.modelName})", style = MaterialTheme.typography.titleMedium)
@@ -98,13 +113,22 @@ fun GenerationScreen(
                             asset.errorMessage?.let { errMsg ->
                                 Text(errMsg, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
                             }
+                            asset.assetUrl?.let { link ->
+                                OutlinedButton(onClick = {
+                                    val intent = android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(link))
+                                    try {
+                                        context.startActivity(intent)
+                                    } catch (_: android.content.ActivityNotFoundException) {
+                                        android.widget.Toast.makeText(context, "No browser available", android.widget.Toast.LENGTH_LONG).show()
+                                    }
+                                }) { Text("Open ${asset.assetType}") }
+                            }
                             if (asset.assetType == "image" && asset.assetUrl != null) {
                                 AsyncImage(model = asset.assetUrl, contentDescription = null, modifier = Modifier.fillMaxWidth().height(160.dp))
                             }
                         }
                     }
                 }
-            }
         }
     }
 }

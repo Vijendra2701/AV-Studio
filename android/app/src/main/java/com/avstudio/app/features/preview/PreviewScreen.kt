@@ -75,7 +75,7 @@ fun PreviewScreen(
                     IconButton(onClick = { isMuted = !isMuted }) {
                         Icon(if (isMuted) Icons.Default.VolumeOff else Icons.Default.VolumeUp, "Audio")
                     }
-                    IconButton(onClick = { fullscreen = true }) {
+                    IconButton(enabled = !playbackUrl.isNullOrBlank(), onClick = { fullscreen = true }) {
                         Icon(Icons.Default.Fullscreen, "Fullscreen")
                     }
                 }
@@ -110,7 +110,7 @@ fun PreviewScreen(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant
             ) {
-                if (!playbackUrl.isNullOrBlank()) {
+                if (fullscreen) { Spacer(Modifier.fillMaxSize()) } else if (!playbackUrl.isNullOrBlank()) {
                     AndroidView(
                         factory = { ctx ->
                             PlayerView(ctx).apply {

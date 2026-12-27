@@ -44,17 +44,7 @@ fun SplashScreen(
         contentAlignment = Alignment.Center
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = VioletPrimary,
-                modifier = Modifier.size(84.dp)
-            ) {
-                Box(contentAlignment = Alignment.Center) {
-                    Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.onPrimary, modifier = Modifier.size(44.dp))
-                }
-            }
-            Spacer(Modifier.height(18.dp))
-            Text("AV Studio", style = MaterialTheme.typography.headlineLarge)
+            androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(com.avstudio.app.R.drawable.av_logo), "AV Studio", Modifier.width(288.dp))
             Text("Autonomous AI Video Editor", style = MaterialTheme.typography.bodyMedium, color = VioletAccent)
             Spacer(Modifier.height(24.dp))
             CircularProgressIndicator(modifier = Modifier.size(28.dp), strokeWidth = 2.5.dp)
@@ -147,7 +137,7 @@ fun AuthScreen(
         verticalArrangement = Arrangement.Center
     ) {
         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-            Text("AV Studio", style = MaterialTheme.typography.headlineLarge, fontWeight = FontWeight.Bold)
+            androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(com.avstudio.app.R.drawable.av_logo), "AV Studio", Modifier.width(234.dp))
             TextButton(onClick = { showServerDialog = true }) {
                 Icon(Icons.Default.Dns, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(Modifier.width(6.dp))

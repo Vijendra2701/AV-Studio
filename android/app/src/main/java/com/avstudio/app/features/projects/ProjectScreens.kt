@@ -1,5 +1,6 @@
 package com.avstudio.app.features.projects
 
+import androidx.compose.foundation.horizontalScroll
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -131,7 +132,7 @@ fun NewProjectScreen(
                     Column(modifier = Modifier.padding(12.dp)) {
                         pickedItems.forEachIndexed { idx, item ->
                             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                Text("${item.label} (${item.mediaType})", style = MaterialTheme.typography.bodyMedium)
+                                Text("${item.label} (${item.mediaType})", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                                 IconButton(onClick = { pickedItems.removeAt(idx) }) { Icon(Icons.Default.Delete, "Remove") }
                             }
                         }
@@ -140,12 +141,12 @@ fun NewProjectScreen(
             }
 
             Text("2. Platform & Aspect Ratio", style = MaterialTheme.typography.titleMedium)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                 listOf("9:16", "16:9", "1:1", "4:5", "21:9").forEach { ar ->
                     FilterChip(selected = aspectRatio == ar, onClick = { aspectRatio = ar }, label = { Text(ar) })
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                 listOf("instagram_reel" to "Reels", "youtube_shorts" to "Shorts", "youtube_video" to "YouTube", "product_ad" to "Product Ad").forEach { (k, v) ->
                     FilterChip(selected = platform == k, onClick = { platform = k }, label = { Text(v) })
                 }
@@ -153,7 +154,7 @@ fun NewProjectScreen(
 
             if (state.brandKits.isNotEmpty()) {
                 Text("Brand Kit", style = MaterialTheme.typography.titleMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(selected = selectedBrandId == null, onClick = { selectedBrandId = null }, label = { Text("None") })
                     state.brandKits.forEach { kit ->
                         FilterChip(selected = selectedBrandId == kit.id, onClick = { selectedBrandId = kit.id }, label = { Text(kit.name) })
@@ -196,10 +197,10 @@ fun NewProjectScreen(
             }
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
-                Text("Short Clips to Generate: $multiClipCount", style = MaterialTheme.typography.bodyMedium)
+                Text("Short Clips to Generate: $multiClipCount", modifier = Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
                 Row {
-                    IconButton(onClick = { if (multiClipCount > 1) multiClipCount-- }) { Icon(Icons.Default.Remove, null) }
-                    IconButton(onClick = { if (multiClipCount < 5) multiClipCount++ }) { Icon(Icons.Default.Add, null) }
+                    IconButton(enabled = multiClipCount > 1, onClick = { if (multiClipCount > 1) multiClipCount-- }) { Icon(Icons.Default.Remove, null) }
+                    IconButton(enabled = multiClipCount < 5, onClick = { if (multiClipCount < 5) multiClipCount++ }) { Icon(Icons.Default.Add, null) }
                 }
             }
 
@@ -259,7 +260,7 @@ fun ProjectHistoryScreen(
         }
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 listOf("all" to "All", "processing" to "Active", "completed" to "Done", "failed" to "Failed", "draft" to "Drafts").forEach { (k, lbl) ->
                     FilterChip(selected = filter == k, onClick = { filter = k }, label = { Text(lbl) })
                 }

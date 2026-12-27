@@ -621,13 +621,14 @@ class AppViewModel @Inject constructor(
     }
 
     fun generateAsset(type: String, prompt: String, mood: String?, aspectRatio: String) {
+        if (_state.value.isBusy || prompt.isBlank()) return
         viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            _state.update { it.copy(isBusy = true, errorBanner = null, statusBanner = null) }
             runCatching {
                 api.generateAsset(
                     GenerateAssetRequestDto(
                         assetType = type,
-                        prompt = prompt,
+                        prompt = prompt.trim(),
                         projectId = _state.value.activeProject?.id,
                         aspectRatio = aspectRatio,
                         mood = mood,
@@ -639,7 +640,7 @@ class AppViewModel @Inject constructor(
                 val msg = if (res.status == "completed") "Generated ${res.assetType} ready (${res.providerName})." else res.errorMessage
                 _state.update {
                     it.copy(
-                        isBusy = false,
+                        isBusy = false, generatedAssets = listOf(res) + it.generatedAssets.filterNot { old -> old.id == res.id },
                         statusBanner = if (res.status == "completed") msg else null,
                         errorBanner = if (res.status != "completed") msg else null
                     )

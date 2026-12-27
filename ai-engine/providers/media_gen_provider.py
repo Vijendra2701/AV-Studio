@@ -42,6 +42,8 @@ async def generate_image_asset(
     settings = get_settings()
     provider = settings.av_image_gen_provider.lower()
     url = settings.av_image_gen_url.rstrip("/")
+    if provider == "modal_cpu":
+        return await _cpu_preview(prompt, out_path, width, height, False)
 
     if provider == "automatic1111" and url:
         try:
@@ -144,6 +146,8 @@ async def generate_video_asset(
     settings = get_settings()
     provider = settings.av_video_gen_provider.lower()
     url = settings.av_video_gen_url.rstrip("/")
+    if provider == "modal_cpu":
+        return await _cpu_preview(prompt, out_path, width, height, True)
 
     if provider in {"wan_worker", "cogvideo_worker", "comfyui"} and url:
         try:
@@ -357,3 +361,32 @@ async def generate_voice_asset(
         license_tag="unconfigured",
         error_message="TTS model not configured. Install Piper binary and set AV_PIPER_MODEL_PATH (or configure Kokoro worker).",
     )
+
+
+async def _cpu_preview(prompt, path, width, height, video):
+    import asyncio
+    import logging
+    model = "AnimateDiff-Lightning" if video else "SD 1.5"
+    if width == height:
+        w = h = 320 if video else 448
+    else:
+        w, h = (448, 256) if video else (512, 288)
+        if width < height:
+            w, h = h, w
+        if width * 5 == height * 4:
+            w, h = (256, 320) if video else (384, 480)
+    try:
+        import modal
+        worker = modal.Function.from_name("av-studio", "generate_preview")
+        data = await asyncio.wait_for(worker.remote.aio(prompt, video, w, h), timeout=145)
+        if not (data[4:8] == b"ftyp" if video else data.startswith(b"\x89PNG\r\n\x1a\n")):
+            raise ValueError("Invalid preview format")
+        path.write_bytes(data)
+        return GeneratedAssetResult(True, "modal_cpu", model, path,
+                                    "video/mp4" if video else "image/png",
+                                    5.0 if video else None, w, h, "CreativeML Open RAIL-M")
+    except Exception:
+        logging.getLogger(__name__).exception("CPU preview failed for %s", model)
+        return GeneratedAssetResult(False, "modal_cpu", model, None, None, None, None, None,
+                                    "CreativeML Open RAIL-M",
+                                    "CPU generation failed. Check the Modal allowance and worker logs before retrying.")

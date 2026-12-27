@@ -40,7 +40,7 @@ for name in ("backend", "ai-engine", "audio-engine", "video-engine"):
         ROOT / name, f"/opt/avstudio/{name}", copy=True,
         ignore=["**/__pycache__/**", "**/*.pyc", "**/*.db*", "**/storage/**", "**/tests/**"],
     )
-image = image.run_commands("python -m pip install --no-cache-dir '/opt/avstudio[asr]'")
+image = image.run_commands("python -m pip install --no-cache-dir modal==1.7.1 '/opt/avstudio[asr]'")
 
 ENV = {
     "AV_ENV": "production",
@@ -63,8 +63,8 @@ ENV = {
     "AV_ASR_MODEL": "tiny",
     "AV_ASR_DEVICE": "cpu",
     "AV_ASR_COMPUTE_TYPE": "int8",
-    "AV_IMAGE_GEN_PROVIDER": "none",
-    "AV_VIDEO_GEN_PROVIDER": "none",
+    "AV_IMAGE_GEN_PROVIDER": "modal_cpu",
+    "AV_VIDEO_GEN_PROVIDER": "modal_cpu",
     "AV_MUSIC_GEN_PROVIDER": "none",
     "AV_TTS_PROVIDER": "none",
     "AV_VOICE_CLONE_PROVIDER": "none",
@@ -188,3 +188,73 @@ class AVStudio:
             return response
 
         return api
+
+
+CACHE_WEIGHTS = """
+from huggingface_hub import snapshot_download, hf_hub_download
+snapshot_download("stable-diffusion-v1-5/stable-diffusion-v1-5", allow_patterns=[
+        "model_index.json", "scheduler/*.json", "tokenizer/*", "*/config.json",
+        "unet/diffusion_pytorch_model.safetensors", "vae/diffusion_pytorch_model.safetensors",
+        "text_encoder/model.safetensors", "feature_extractor/*.json",
+        "safety_checker/model.safetensors",
+    ])
+hf_hub_download("ByteDance/AnimateDiff-Lightning", "animatediff_lightning_2step_diffusers.safetensors")
+"""
+
+# Weights live in the image, outside the owner's media volume. No public inference endpoint.
+cpu_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .apt_install("ffmpeg")
+    .pip_install("torch==2.6.0+cpu", "torchvision==0.21.0+cpu",
+                 extra_index_url="https://download.pytorch.org/whl/cpu")
+    .pip_install("diffusers==0.33.1", "transformers==4.49.0", "accelerate==1.5.2",
+                 "huggingface_hub==0.30.2", "numpy<2", "safetensors", "pillow")
+    .env({"HF_HOME": "/models", "HF_HUB_DISABLE_TELEMETRY": "1"})
+    .run_commands("python - <<'PY'\n" + CACHE_WEIGHTS + "\nPY")
+    .env({"HF_HUB_OFFLINE": "1"})
+)
+
+
+@app.function(image=cpu_image, serialized=True, cpu=4, memory=14336, max_containers=1,
+              min_containers=0, scaledown_window=5, timeout=140, retries=0)
+def generate_preview(prompt: str, video: bool, width: int, height: int):
+    import io
+    import subprocess
+    import torch
+    from diffusers import (AnimateDiffPipeline, MotionAdapter, EulerDiscreteScheduler,
+                           StableDiffusionPipeline, DPMSolverMultistepScheduler)
+    from huggingface_hub import hf_hub_download
+    from safetensors.torch import load_file
+
+    torch.set_num_threads(4)
+    base = "stable-diffusion-v1-5/stable-diffusion-v1-5"
+    with torch.inference_mode():
+        if not video:
+            pipe = StableDiffusionPipeline.from_pretrained(base, use_safetensors=True)
+            pipe.scheduler = DPMSolverMultistepScheduler.from_config(pipe.scheduler.config)
+            result = pipe(prompt, width=width, height=height, num_inference_steps=12)
+            if any(result.nsfw_content_detected or []):
+                raise ValueError("Image filtered")
+            buf = io.BytesIO()
+            result.images[0].save(buf, format="PNG")
+            return buf.getvalue()
+
+        adapter = MotionAdapter()
+        adapter.load_state_dict(load_file(hf_hub_download(
+            "ByteDance/AnimateDiff-Lightning", "animatediff_lightning_2step_diffusers.safetensors")))
+        pipe = AnimateDiffPipeline.from_pretrained(base, motion_adapter=adapter, use_safetensors=True)
+        pipe.scheduler = EulerDiscreteScheduler.from_config(
+            pipe.scheduler.config, timestep_spacing="trailing", beta_schedule="linear")
+        pipe.enable_vae_slicing()
+        frames = pipe(prompt, width=width, height=height, num_frames=16,
+                      guidance_scale=1.0, num_inference_steps=2).frames[0]
+        import tempfile
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "clip.mp4"
+            subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
+                            "-s", f"{width}x{height}", "-framerate", "16/5", "-i", "-",
+                            "-vf", "fps=24", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            "-movflags", "+faststart", str(path)],
+                           input=b"".join(frame.convert("RGB").tobytes() for frame in frames),
+                           check=True, timeout=20)
+            return path.read_bytes()

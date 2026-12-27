@@ -64,8 +64,8 @@ async def capabilities() -> dict:
             "device": settings.av_asr_device,
         },
         "generative_workers": {
-            "image": {"provider": settings.av_image_gen_provider, "configured": bool(settings.av_image_gen_url)},
-            "video": {"provider": settings.av_video_gen_provider, "configured": bool(settings.av_video_gen_url)},
+            "image": {"provider": settings.av_image_gen_provider, "configured": settings.av_image_gen_provider == "modal_cpu" or bool(settings.av_image_gen_url)},
+            "video": {"provider": settings.av_video_gen_provider, "configured": settings.av_video_gen_provider == "modal_cpu" or bool(settings.av_video_gen_url)},
             "music": {"provider": settings.av_music_gen_provider, "procedural_synth_available": True},
             "tts": {"provider": settings.av_tts_provider, "configured": bool(settings.av_piper_model_path)},
             "voice_clone": {"provider": settings.av_voice_clone_provider, "configured": bool(settings.av_voice_clone_url)},

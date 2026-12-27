@@ -11,6 +11,8 @@
     <application
         android:name=".AvStudioApplication"
         android:allowBackup="false"
+        android:icon="@drawable/av_icon"
+        android:roundIcon="@drawable/av_icon"
         android:label="${appName}"
         android:networkSecurityConfig="@xml/network_security_config"
         android:supportsRtl="true"
