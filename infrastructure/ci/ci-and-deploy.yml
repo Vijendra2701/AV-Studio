@@ -1,0 +1,78 @@
+name: CI and Automated Cloud Deployment
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  backend-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg libgl1 fonts-noto-core fonts-noto-extra
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install AV Studio dependencies
+        run: pip install --upgrade pip && pip install -e ".[postgres]"
+      - name: Run database migration & pytest suite
+        run: |
+          alembic upgrade head
+          pytest -v backend/tests
+
+  deploy-cloud:
+    needs: backend-tests
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Deploy to Hugging Face Space (if HF_TOKEN and HF_SPACE_ID secrets are set)
+        if: ${{ secrets.HF_TOKEN != '' && vars.HF_SPACE_ID != '' }}
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_SPACE_ID: ${{ vars.HF_SPACE_ID }}
+        run: |
+          python - <<'EOF'
+          import os, shutil, tempfile
+          from pathlib import Path
+          from subprocess import run
+
+          space_id = os.environ["HF_SPACE_ID"]
+          token = os.environ["HF_TOKEN"]
+          repo_url = f"https://user:{token}@huggingface.co/spaces/{space_id}"
+
+          with tempfile.TemporaryDirectory() as tmp:
+              tmp_path = Path(tmp)
+              for item in ("backend", "ai-engine", "video-engine", "audio-engine", "pyproject.toml", "alembic.ini"):
+                  src = Path(item)
+                  dst = tmp_path / item
+                  if src.is_dir():
+                      shutil.copytree(src, dst, ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "storage", "*.db*"))
+                  else:
+                      shutil.copy2(src, dst)
+              shutil.copy2("infrastructure/cloud/Dockerfile.hf", tmp_path / "Dockerfile")
+              (tmp_path / "README.md").write_text(
+                  "---\ntitle: AV Studio Backend\nsdk: docker\napp_port: 7860\n---\nAV Studio Autonomous AI Video Editing API\n",
+                  encoding="utf-8",
+              )
+              run(["git", "init"], cwd=tmp_path, check=True)
+              run(["git", "config", "user.email", "ci@avstudio.local"], cwd=tmp_path, check=True)
+              run(["git", "config", "user.name", "AV Studio CI"], cwd=tmp_path, check=True)
+              run(["git", "checkout", "-b", "main"], cwd=tmp_path, check=True)
+              run(["git", "add", "."], cwd=tmp_path, check=True)
+              run(["git", "commit", "-m", "Deploy AV Studio backend from GitHub main"], cwd=tmp_path, check=True)
+              run(["git", "push", "--force", repo_url, "main"], cwd=tmp_path, check=True)
+          EOF
+
+      - name: Trigger Render Deploy Hook (if RENDER_DEPLOY_HOOK_URL secret is set)
+        if: ${{ secrets.RENDER_DEPLOY_HOOK_URL != '' }}
+        env:
+          HOOK_URL: ${{ secrets.RENDER_DEPLOY_HOOK_URL }}
+        run: curl -fsSL -X POST "$HOOK_URL"

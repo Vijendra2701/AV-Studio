@@ -10,7 +10,7 @@ This guide deploys AV Studio **100% remotely on free-tier infrastructure** with 
 | Alternative Backend Host | **Render.com (`render.yaml`)** | 512 MB RAM, sleeps after 15 min inactivity (tight for 4K / Whisper; use HF Spaces 16 GB RAM for reliable video rendering). |
 | Persistent PostgreSQL | **Neon (`neon.tech`) Free Tier** | 0.5 GB Postgres, auto-scales & wakes cleanly, no credit card, persists accounts/projects across container restarts. |
 | Persistent Media Storage | **Cloudflare R2 or Supabase Storage (S3)** | R2: 10 GB/mo free; Supabase: 1 GB free. Prevents uploaded/rendered videos from resetting on ephemeral Space rebuilds. |
-| CI/CD Automation | **GitHub Actions** | [`.github/workflows/ci-and-deploy.yml`](../.github/workflows/ci-and-deploy.yml) runs `pytest` on every push to `main` and automatically deploys to Hugging Face Space or Render. |
+| CI/CD Automation | **GitHub Actions** | [`infrastructure/ci/ci-and-deploy.yml`](../infrastructure/ci/ci-and-deploy.yml) (copy to `.github/workflows/` via GitHub UI or after `gh auth refresh -s workflow`) runs `pytest` on `main` and automatically deploys to Hugging Face Space or Render. |
 
 ## Features Supported vs. Limited on Free CPU Cloud
 - **Works fully in the cloud**: Account auth (Argon2id + JWT), chunked resumable uploads, autonomous multilingual English/Hindi/Hinglish editing, scene/blur/brightness/motion analysis, FFmpeg trimming/merging/transitions/color grading/keyframe zoom, original voice preservation, pitch/clarity/noise DSP, procedural BGM synthesis + ducking, SRT/VTT/ASS subtitles (`faster-whisper` `tiny` `int8` CPU), QA & bounded self-correction, Brand Kits, Preference Memory, and up to 4K export.
