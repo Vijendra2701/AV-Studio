@@ -105,8 +105,18 @@ class AppViewModel @Inject constructor(
             }
         }
         if (tokenStore.isLoggedIn()) {
+            wakeCloudBackend()
             refreshDashboard()
             resumeOngoingJobsIfAny()
+        } else {
+            wakeCloudBackend()
+        }
+    }
+
+    fun wakeCloudBackend() {
+        viewModelScope.launch {
+            runCatching { api.pingHealth() }
+                .onSuccess { fetchCapabilities() }
         }
     }
 

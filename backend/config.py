@@ -7,10 +7,20 @@ import shutil
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def normalize_database_url(url: str) -> str:
+    """Ensure PostgreSQL URLs from cloud providers (Neon, Render, Supabase) use async psycopg driver."""
+    clean = (url or "").strip()
+    if clean.startswith("postgres://"):
+        return "postgresql+psycopg://" + clean[len("postgres://") :]
+    if clean.startswith("postgresql://"):
+        return "postgresql+psycopg://" + clean[len("postgresql://") :]
+    return clean
 
 
 def _auto_detect_binary(configured: str, tool_name: str, extra_globs: list[str]) -> str:
@@ -42,9 +52,9 @@ class Settings(BaseSettings):
     av_env: str = Field(default="development")
     av_app_name: str = Field(default="AV Studio")
     av_api_host: str = Field(default="0.0.0.0")
-    av_api_port: int = Field(default=8000)
+    av_api_port: int = Field(default_factory=lambda: int(os.getenv("PORT", "8000")))
     av_public_base_url: str = Field(default="http://127.0.0.1:8000")
-    av_cors_origins: str = Field(default="http://localhost:3000,http://localhost:8000")
+    av_cors_origins: str = Field(default="*")
 
     # Security & Authentication
     av_jwt_secret_key: str = Field(default="DEV_ONLY_UNSAFE_REPLACE_WITH_SECURE_SECRET_64_BYTES_MINIMUM")
@@ -57,7 +67,17 @@ class Settings(BaseSettings):
     av_auth_rate_limit_per_minute: int = Field(default=20)
 
     # Database & Queue
-    av_database_url: str = Field(default=f"sqlite+aiosqlite:///{(REPO_ROOT / 'backend' / 'avstudio_dev.db').as_posix()}")
+    av_database_url: str = Field(
+        default_factory=lambda: normalize_database_url(
+            os.getenv("DATABASE_URL")
+            or f"sqlite+aiosqlite:///{(REPO_ROOT / 'backend' / 'avstudio_dev.db').as_posix()}"
+        )
+    )
+
+    @field_validator("av_database_url", mode="before")
+    @classmethod
+    def _normalize_db_url(cls, value: str) -> str:
+        return normalize_database_url(value)
     av_queue_backend: str = Field(default="durable_local")  # durable_local | celery
     av_redis_url: str = Field(default="redis://localhost:6379/0")
 

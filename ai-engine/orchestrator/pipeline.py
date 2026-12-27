@@ -344,12 +344,14 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
                 change_summary += " Auto-corrected: " + "; ".join(actions)
 
         assert render_out is not None and qa_result is not None
+        storage.sync_output_to_remote(output_rel_key)
 
         # Persist thumbnail & subtitles alongside version
         thumb_key: str | None = None
         try:
             thumb_rel, thumb_path = storage.make_output_path(user_id, "thumbnails", version_id, "preview.jpg")
             extract_thumbnail(output_path, thumb_path, at_seconds=min(0.5, render_out.duration_seconds * 0.25), ffmpeg_bin=settings.ffmpeg_path)
+            storage.sync_output_to_remote(thumb_rel)
             thumb_key = thumb_rel
         except Exception as exc:
             logger.warning("Preview thumbnail skipped: %s", exc)

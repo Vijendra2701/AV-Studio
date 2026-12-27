@@ -19,9 +19,11 @@ android {
         versionName = "1.0.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
-        // Default configurable server base URL (overrideable in Settings screen; never hardcodes localhost in production)
-        buildConfigField("String", "DEFAULT_API_BASE_URL", "\"https://api.avstudio.example/\"")
-        buildConfigField("String", "DEV_EMULATOR_API_URL", "\"http://10.0.2.2:8000/\"")
+        val cloudUrl = (project.findProperty("AV_CLOUD_URL") as String?)
+            ?: System.getenv("AV_CLOUD_URL")
+            ?: "https://vijendra2701-av-studio.hf.space/"
+        val normalizedCloudUrl = if (cloudUrl.endsWith("/")) cloudUrl else "$cloudUrl/"
+        buildConfigField("String", "DEFAULT_API_BASE_URL", "\"$normalizedCloudUrl\"")
     }
 
     flavorDimensions += "variant"
@@ -62,7 +64,12 @@ android {
 
     buildTypes {
         debug {
-            buildConfigField("String", "DEFAULT_API_BASE_URL", "\"http://10.0.2.2:8000/\"")
+            val cloudUrl = (project.findProperty("AV_CLOUD_URL") as String?)
+                ?: System.getenv("AV_CLOUD_URL")
+            if (!cloudUrl.isNullOrBlank()) {
+                val normalized = if (cloudUrl.endsWith("/")) cloudUrl else "$cloudUrl/"
+                buildConfigField("String", "DEFAULT_API_BASE_URL", "\"$normalized\"")
+            }
         }
         release {
             isMinifyEnabled = true
@@ -72,8 +79,6 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            // Uses configurable backend URL rather than localhost
-            buildConfigField("String", "DEFAULT_API_BASE_URL", "\"https://api.avstudio.example/\"")
         }
     }
 

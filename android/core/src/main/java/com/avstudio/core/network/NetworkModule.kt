@@ -13,6 +13,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import retrofit2.Retrofit
 import retrofit2.converter.kotlinx.serialization.asConverterFactory
+import java.io.IOException
 import java.util.concurrent.TimeUnit
 import javax.inject.Named
 import javax.inject.Provider
@@ -101,12 +102,44 @@ object NetworkModule {
             }
         }
 
+        val coldStartRetryInterceptor = Interceptor { chain ->
+            val req = chain.request()
+            val retryableMethod = req.method.equals("GET", ignoreCase = true) ||
+                req.method.equals("HEAD", ignoreCase = true) ||
+                req.url.encodedPath.endsWith("/auth/login")
+            var attempt = 0
+            var lastEx: IOException? = null
+            var response: Response? = null
+            while (attempt < 3) {
+                try {
+                    response?.close()
+                    response = chain.proceed(req)
+                    if (!retryableMethod || response.code !in setOf(502, 503, 504)) {
+                        return@Interceptor response
+                    }
+                } catch (ioe: IOException) {
+                    lastEx = ioe
+                    if (!retryableMethod) throw ioe
+                }
+                attempt++
+                if (attempt < 3) {
+                    try {
+                        Thread.sleep(2000L * attempt)
+                    } catch (_: InterruptedException) {
+                        break
+                    }
+                }
+            }
+            response ?: throw (lastEx ?: IOException("Cloud server wake-up failed after retries"))
+        }
+
         return OkHttpClient.Builder()
-            .connectTimeout(25, TimeUnit.SECONDS)
-            .readTimeout(180, TimeUnit.SECONDS)
-            .writeTimeout(180, TimeUnit.SECONDS)
+            .connectTimeout(65, TimeUnit.SECONDS)
+            .readTimeout(300, TimeUnit.SECONDS)
+            .writeTimeout(300, TimeUnit.SECONDS)
             .addInterceptor(dynamicBaseUrlInterceptor)
             .addInterceptor(authInterceptor)
+            .addInterceptor(coldStartRetryInterceptor)
             .authenticator(tokenAuthenticator)
             .build()
     }

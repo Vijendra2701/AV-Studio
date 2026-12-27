@@ -113,6 +113,7 @@ async def _run_export_job(db, job: ProcessingJob) -> None:
     )
 
     exp_row.storage_key = rel_key
+    storage.sync_output_to_remote(rel_key)
     exp_row.file_size_bytes = out_path.stat().st_size
     exp_row.sha256_checksum = storage.compute_sha256(out_path)
     exp_row.status = "completed"

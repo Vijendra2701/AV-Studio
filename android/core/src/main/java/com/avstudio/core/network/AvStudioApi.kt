@@ -38,6 +38,9 @@ interface AvStudioApi {
     suspend fun deleteAccount(): Map<String, Boolean>
 
     // System
+    @GET("api/v1/system/health")
+    suspend fun pingHealth(): kotlinx.serialization.json.JsonObject
+
     @GET("api/v1/system/capabilities")
     suspend fun getCapabilities(): SystemCapabilitiesDto
 

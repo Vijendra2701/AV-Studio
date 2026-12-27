@@ -15,9 +15,16 @@ from av_backend.config import get_settings
 router = APIRouter(prefix="/api/v1/system", tags=["System"])
 
 
-@router.get("/health")
+@router.api_route("/health", methods=["GET", "HEAD"])
 async def health() -> dict:
-    return {"status": "ok", "service": "av-studio-backend"}
+    settings = get_settings()
+    return {
+        "status": "ok",
+        "service": "av-studio-backend",
+        "environment": settings.av_env,
+        "persistent_database": not settings.av_database_url.startswith("sqlite"),
+        "persistent_storage": settings.av_storage_backend == "s3",
+    }
 
 
 @router.get("/capabilities")

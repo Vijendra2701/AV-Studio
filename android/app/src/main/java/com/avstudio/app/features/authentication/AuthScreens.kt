@@ -270,7 +270,7 @@ fun AuthScreen(
             title = { Text("Configure Backend Server") },
             text = {
                 Column {
-                    Text("Use http://10.0.2.2:8000/ for Android Emulator or your HTTPS self-hosted domain.", style = MaterialTheme.typography.bodyMedium)
+                    Text("Enter your cloud HTTPS backend URL (e.g. https://vijendra2701-av-studio.hf.space/).", style = MaterialTheme.typography.bodyMedium)
                     Spacer(Modifier.height(10.dp))
                     OutlinedTextField(value = urlDraft, onValueChange = { urlDraft = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
                 }
