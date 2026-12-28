@@ -43,6 +43,7 @@ class ParsedCommandIntent:
     music_requested: bool | None = None
     music_volume_delta: str | None = None  # softer | louder | mute | none
     music_mood: str | None = None
+    audio_choice: str | None = None
     preserve_original_voice: bool = True
     voice_modification_requested: bool = False
     restore_original_voice: bool = False
@@ -300,4 +301,24 @@ class CommandUnderstandingAgent:
             if isinstance(llm_data.get("cta_text"), str) and llm_data["cta_text"].strip():
                 intent.cta_text = sanitize_untrusted_text(llm_data["cta_text"], 120)
 
+        # An explicit UI selection wins over ambiguous or conflicting prose.
+        choice = re.search(r"audio choice:\s*(original|deeper|higher|mute|song)\s*(?:\(short clip highlight #\d+\))?\s*$", low)
+        words = re.sub(r"\s+", " ", low.replace("’", "'").replace("vocie", "voice").replace("chanage", "change"))
+        if choice:
+            intent.audio_choice = choice[1]
+        elif re.search(r"(?:do not|don't|dont|never) (?:change|alter|replace|mute|remove|lower|raise).{0,26}(?:voice|audio|sound|song|music)|(?:keep|preserve|restore|retain).{0,20}(?:voice|original audio|original sound)|voice same|voice mat bad|voice change mat|awaz change mat|awaz mat bad|आवाज़ मत बदल", words) or intent.restore_original_voice:
+            intent.audio_choice = "original"
+        elif re.search(r"\breplace\b.{0,65}\b(song|music|track|audio file|mp3)\b|(?:voice|audio|sound).{0,35}(?:instead|ki jagah|replace).{0,20}(?:song|music|gana|gaana)|(?:song|music) instead of .{0,15}(?:voice|audio)|(?:remove|mute).{0,25}(?:voice|audio).{0,30}(?:song|music)|(?:आवाज|आवाज़).{0,18}गाना", words):
+            intent.audio_choice = "song"
+        elif re.search(r"\b(?:mute|silence|remove) (?:the |my |original |video )*(?:voice|audio|sound|video)\b|^mute$|(?:voice|awaz|awaaz|audio) (?:hata|mute|band)|आवा[जज़]+़? हट", words):
+            intent.audio_choice = "mute"
+        elif re.search(r"(?:higher|raise|higher pitched|high pitch|lighter).{0,20}voice|voice.{0,16}(?:higher|high pitch)|(?:awaaz|awaz) patli|आवाज़ पतली", words) or intent.pitch_semitones > 0:
+            intent.audio_choice = "higher"
+        elif re.search(r"\b(?:change|lower|deepen|deep|deeper|modify|alter) (?:the |my |this |video.s |original |real |video |of |pitch )*voice\b|(?:voice|awaz|awaaz|aawaz) (?:ko |ka |thodi |thoda |sound |more |mujhe )*(?:badal|badl|change|deep|lower|bhari)|आवा[जज़]+़?.{0,12}बदल", words) or intent.pitch_semitones < 0:
+            intent.audio_choice = "deeper"
+        if intent.audio_choice:
+            intent.restore_original_voice = intent.audio_choice == "original"
+            intent.voice_modification_requested = not intent.restore_original_voice
+            intent.preserve_original_voice = intent.restore_original_voice
+            intent.pitch_semitones = {"higher": 3.0, "deeper": -3.0}.get(intent.audio_choice, 0.0)
         return intent

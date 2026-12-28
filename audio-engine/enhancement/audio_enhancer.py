@@ -58,6 +58,7 @@ def build_voice_audio_filter_chain(policy: VoicePreservationPolicy, sample_rate:
         pitch_ratio = 2.0 ** (policy.pitch_semitones / 12.0)
         if abs(policy.pitch_semitones) > 0.05:
             # Shift pitch using asetrate + aresample, then compensate tempo via atempo
+            filters.append(f"aresample={sample_rate}")
             filters.append(f"asetrate={int(round(sample_rate * pitch_ratio))}")
             filters.append(f"aresample={sample_rate}")
             comp_tempo = max(0.5, min(2.0, policy.tempo_factor / pitch_ratio))

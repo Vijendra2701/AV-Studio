@@ -14,6 +14,7 @@ class ResolutionSpec(BaseModel):
 
 
 class VoicePreservationPolicy(BaseModel):
+    source_audio: Literal["include", "mute", "replace"] = "include"
     preserve_original_voice: bool = True
     preserve_original_media: bool = True
     preserve_lip_sync: bool = True

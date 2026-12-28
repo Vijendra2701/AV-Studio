@@ -198,6 +198,16 @@ def execute_editing_plan(
     text_ops = [op for op in plan.operations if isinstance(op, TextOverlayOperation)]
     logo_ops = [op for op in plan.operations if isinstance(op, LogoOverlayOperation)]
     music_ops = [op for op in plan.operations if isinstance(op, BackgroundMusicOperation)]
+    source_audio = plan.voice_policy.source_audio
+    if source_audio != "include" and not plan.voice_policy.voice_modification_requested:
+        raise ValueError("Suppressing source audio requires explicit approval.")
+    if source_audio == "replace":
+        track = source_paths.get(music_ops[0].source_id) if music_ops else None
+        if not track or track[1] != "audio" or not track[0].is_file() or track[0] != music_file_path:
+            raise ValueError("The selected replacement track is missing. Attach it again.")
+    if source_audio == "mute":
+        music_ops = []
+    heard_source = False
     pip_ops = [op for op in plan.operations if isinstance(op, PictureInPictureOperation)]
     split_ops = [op for op in plan.operations if isinstance(op, SplitScreenOperation)]
     sub_ops = [op for op in plan.operations if op.type == "generate_subtitles"]
@@ -290,7 +300,8 @@ def execute_editing_plan(
         else:
             raw_dur = max(0.2, clip.end_seconds - clip.start_seconds)
             afilters: list[str] = []
-            if probe.has_audio:
+            if probe.has_audio and source_audio == "include":
+                heard_source = True
                 if clip.reverse:
                     afilters.append("areverse")
                 if abs(clip.speed - 1.0) > 0.01:
@@ -566,6 +577,9 @@ def execute_editing_plan(
         filter_parts.append(f"{cur_v}[logo_s]overlay={pos_expr}[v_logo]")
         cur_v = "[v_logo]"
 
+    if abs(plan.voice_policy.pitch_semitones) > 0.01 and not heard_source:
+        raise ValueError("No source audio found to change. Select a video with sound.")
+
     # Optional Background Music with Automatic Ducking under Speech
     if music_ops and music_file_path and music_file_path.is_file():
         mop = music_ops[0]
@@ -580,7 +594,10 @@ def execute_editing_plan(
             f"volume={mop.volume:.3f}[bgm]"
         )
         filter_parts.append(music_chain)
-        if mop.duck_under_speech:
+        if source_audio == "replace":
+            # Map only the uploaded track. Never mix speech into a replacement.
+            filter_parts.append("[bgm]anull[a_mix]")
+        elif mop.duck_under_speech:
             filter_parts.append(f"{cur_a}asplit=2[voice_main][voice_sc]")
             filter_parts.append("[bgm][voice_sc]sidechaincompress=threshold=0.03:ratio=6:attack=80:release=450[bgm_ducked]")
             filter_parts.append("[voice_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a_mix]")

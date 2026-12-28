@@ -124,7 +124,7 @@ class MainActivity : ComponentActivity() {
                         AiChatScreen(
                             state = state,
                             onBack = { nav.popBackStack() },
-                            onSendInstruction = { text, mode -> vm.sendConversationalInstruction(text, mode) },
+                            onSendInstruction = { text, mode, song -> vm.sendConversationalInstruction(text, mode, song) },
                             onOpenPreview = { nav.navigate("preview") },
                             onOpenExport = { nav.navigate("export") },
                             onRestoreVersion = { vid -> vm.restoreVersion(vid) },

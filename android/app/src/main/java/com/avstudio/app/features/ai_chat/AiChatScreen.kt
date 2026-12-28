@@ -1,6 +1,9 @@
 package com.avstudio.app.features.ai_chat
 
 import androidx.compose.foundation.horizontalScroll
+import com.avstudio.app.AudioChoice
+import com.avstudio.app.audioInstruction
+import android.net.Uri
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -29,7 +32,7 @@ import com.avstudio.core.ui.VioletPrimary
 fun AiChatScreen(
     state: AppUiState,
     onBack: () -> Unit,
-    onSendInstruction: (String, String) -> Unit,
+    onSendInstruction: (String, String, Uri?) -> Unit,
     onOpenPreview: () -> Unit,
     onOpenExport: () -> Unit,
     onRestoreVersion: (String) -> Unit,
@@ -40,6 +43,15 @@ fun AiChatScreen(
 ) {
     val context = LocalContext.current
     var commandText by remember { mutableStateOf("") }
+    var choice by remember(state.activeProject?.id) { mutableStateOf("") }
+    var song by remember(state.activeProject?.id) { mutableStateOf<Uri?>(null) }
+    val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) {
+            song = uri
+            choice = "song"
+        }
+    }
+    val missingSong = choice == "song" && song == null && state.projectMedia.none { it.mediaType == "audio" }
     val activeVersion = state.projectVersions.firstOrNull { it.id == state.activeProject?.activeVersionId }
         ?: state.projectVersions.firstOrNull()
 
@@ -76,106 +88,120 @@ fun AiChatScreen(
             )
         }
     ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding)) {
+        Column(modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
             val job = state.activeJob
-            if (job != null && (job.status == "queued" || job.status == "running" || job.status == "failed")) {
-                ProcessingProgressCard(job = job, onCancel = onCancelJob)
-            }
-
-            if (activeVersion != null) {
-                ElevatedCard(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
-                    shape = RoundedCornerShape(16.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                "Version ${activeVersion.versionNumber} Ready (${activeVersion.width}x${activeVersion.height})",
-                                style = MaterialTheme.typography.titleMedium
-                            )
-                            Text(
-                                if (activeVersion.originalVoicePreserved) "Original voice preserved • ${String.format("%.1fs", activeVersion.durationSeconds)}"
-                                else "Voice customized • ${String.format("%.1fs", activeVersion.durationSeconds)}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = VioletAccent
-                            )
-                        }
-                        FilledTonalButton(onClick = onOpenPreview) { Text("Preview") }
-                        Spacer(Modifier.width(6.dp))
-                        Button(onClick = onOpenExport) { Text("Export") }
-                    }
-                }
-            }
-
-            if (state.projectVersions.size > 1) {
-                Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(androidx.compose.foundation.rememberScrollState()).padding(horizontal = 14.dp, vertical = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    state.projectVersions.take(5).forEach { v ->
-                        FilterChip(
-                            selected = v.id == activeVersion?.id,
-                            onClick = { onRestoreVersion(v.id) },
-                            label = { Text("v${v.versionNumber}") }
-                        )
-                    }
-                }
-            }
-
+            val running = job?.status == "running" || job?.status == "queued"
             LazyColumn(
-                modifier = Modifier.weight(1f).padding(horizontal = 14.dp),
+                modifier = Modifier.weight(1f),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                item {
+                    Column {
+                        if (job != null && (job.status == "queued" || job.status == "running" || job.status == "failed")) {
+                            ProcessingProgressCard(job = job, onCancel = onCancelJob)
+                        }
+
+                        if (activeVersion != null) {
+                            ElevatedCard(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                                shape = RoundedCornerShape(16.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            "Version ${activeVersion.versionNumber} Ready (${activeVersion.width}x${activeVersion.height})",
+                                            style = MaterialTheme.typography.titleMedium
+                                        )
+                                        Text(
+                                            if (activeVersion.originalVoicePreserved) "Original voice preserved • ${String.format("%.1fs", activeVersion.durationSeconds)}"
+                                            else "Voice customized • ${String.format("%.1fs", activeVersion.durationSeconds)}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = VioletAccent
+                                        )
+                                    }
+                                    FilledTonalButton(onClick = onOpenPreview) { Text("Preview") }
+                                    Spacer(Modifier.width(6.dp))
+                                    Button(onClick = onOpenExport) { Text("Export") }
+                                }
+                            }
+                        }
+
+                        if (state.projectVersions.size > 1) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(androidx.compose.foundation.rememberScrollState()).padding(horizontal = 14.dp, vertical = 4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                state.projectVersions.take(5).forEach { v ->
+                                    FilterChip(
+                                        selected = v.id == activeVersion?.id,
+                                        onClick = { onRestoreVersion(v.id) },
+                                        label = { Text("v${v.versionNumber}") }
+                                    )
+                                }
+                            }
+                        }
+
+                    state.errorBanner?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    }
+                }
                 items(state.conversation) { msg ->
                     ChatBubble(msg)
                 }
             }
 
             Surface(tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth()) {
-                Row(
-                    modifier = Modifier.padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    IconButton(onClick = {
-                        if (state.isRecordingVoice) {
-                            onStopVoiceRecord()
-                        } else {
-                            val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
-                            if (granted) onStartVoiceRecord() else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
-                        }
-                    }) {
-                        Icon(
-                            if (state.isRecordingVoice) Icons.Default.StopCircle else Icons.Default.Mic,
-                            contentDescription = "Voice Command",
-                            tint = if (state.isRecordingVoice) MaterialTheme.colorScheme.error else VioletPrimary
-                        )
-                    }
-                    OutlinedTextField(
-                        value = commandText,
-                        onValueChange = {
-                            commandText = it
-                            onUpdateVoiceDraft(it)
-                        },
-                        placeholder = { Text("Ask AI to revise (e.g., Make music softer)...") },
-                        modifier = Modifier.weight(1f),
-                        maxLines = 3
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    FilledIconButton(
-                        onClick = {
-                            if (commandText.isNotBlank()) {
-                                val mode = if (state.recordedVoiceFile != null) "voice" else "text"
-                                onSendInstruction(commandText, mode)
-                                commandText = ""
-                            }
-                        },
-                        enabled = commandText.isNotBlank() && !state.isBusy
+                Column(Modifier.padding(horizontal = 10.dp)) {
+                    AudioChoice(choice, { choice = it }) { picker.launch(arrayOf("audio/*")) }
+                    if (missingSong) Text("Attach a song before sending.", color = MaterialTheme.colorScheme.error)
+                    else if (choice == "song") Text(if (song != null) "New track selected" else "Using latest attached track", style = MaterialTheme.typography.labelSmall)
+                    Row(
+                        modifier = Modifier.padding(bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.Send, "Send")
+                        IconButton(onClick = {
+                            if (state.isRecordingVoice) {
+                                onStopVoiceRecord()
+                            } else {
+                                val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+                                if (granted) onStartVoiceRecord() else micPermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                            }
+                        }) {
+                            Icon(
+                                if (state.isRecordingVoice) Icons.Default.StopCircle else Icons.Default.Mic,
+                                contentDescription = "Voice Command",
+                                tint = if (state.isRecordingVoice) MaterialTheme.colorScheme.error else VioletPrimary
+                            )
+                        }
+                        OutlinedTextField(
+                            value = commandText,
+                            onValueChange = {
+                                commandText = it
+                                onUpdateVoiceDraft(it)
+                            },
+                            placeholder = { Text("Ask AI to revise (e.g., Make music softer)...") },
+                            modifier = Modifier.weight(1f),
+                            maxLines = 3
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        FilledIconButton(
+                            onClick = {
+                                if (commandText.isNotBlank() || choice.isNotBlank()) {
+                                    val mode = if (state.recordedVoiceFile != null) "voice" else "text"
+                                    onSendInstruction(audioInstruction(commandText, choice), mode, if (choice == "song") song else null)
+                                    choice = ""
+                                    song = null
+                                    onUpdateVoiceDraft("")
+                                    commandText = ""
+                                }
+                            },
+                            enabled = (commandText.isNotBlank() || choice.isNotBlank()) && !missingSong && !running && !state.isBusy
+                        ) {
+                            Icon(Icons.Default.Send, "Send")
+                        }
                     }
                 }
             }

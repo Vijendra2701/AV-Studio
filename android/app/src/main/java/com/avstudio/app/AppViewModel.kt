@@ -366,7 +366,7 @@ class AppViewModel @Inject constructor(
                         isBusy = false,
                         uploadProgress = null,
                         uploadStatusText = null,
-                        activeProject = project,
+                        activeProject = project, voiceTranscriptDraft = "",
                         activeJob = firstJob
                     )
                 }
@@ -386,11 +386,15 @@ class AppViewModel @Inject constructor(
         }
     }
 
-    fun sendConversationalInstruction(instruction: String, inputMode: String = "text") {
+    fun sendConversationalInstruction(instruction: String, inputMode: String = "text", song: Uri? = null) {
         val projectId = _state.value.activeProject?.id ?: return
         viewModelScope.launch {
             _state.update { it.copy(isBusy = true, errorBanner = null) }
             runCatching {
+                if (song != null) {
+                    val track = uploadManager.uploadMediaResumable(projectId, song, "audio") { _ -> }
+                    _state.update { it.copy(projectMedia = it.projectMedia + track) }
+                }
                 val jobs = api.startAutonomousEdit(projectId, EditInstructionDto(instruction = instruction, inputMode = inputMode))
                 val job = jobs.first()
                 JobMonitorWorker.enqueue(context, job.id, projectId)

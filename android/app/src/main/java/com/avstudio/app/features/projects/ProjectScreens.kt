@@ -1,6 +1,13 @@
 package com.avstudio.app.features.projects
 
 import androidx.compose.foundation.horizontalScroll
+import com.avstudio.app.AudioChoice
+import com.avstudio.app.audioInstruction
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.platform.LocalDensity
 import android.Manifest
 import android.content.pm.PackageManager
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -26,7 +33,7 @@ import com.avstudio.app.PendingUploadItem
 import com.avstudio.app.features.home.ProjectRowCard
 import com.avstudio.core.ui.VioletPrimary
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable
 fun NewProjectScreen(
     state: AppUiState,
@@ -44,6 +51,16 @@ fun NewProjectScreen(
     var selectedBrandId by remember { mutableStateOf<String?>(null) }
     var instruction by remember { mutableStateOf("") }
     var multiClipCount by remember { mutableStateOf(1) }
+    var choice by rememberSaveable { mutableStateOf("") }
+    val bringCommand = remember { BringIntoViewRequester() }
+    var focused by remember { mutableStateOf(false) }
+    val keyboard = WindowInsets.ime.getBottom(LocalDensity.current)
+    LaunchedEffect(focused, keyboard) {
+        if (focused) {
+            withFrameNanos { }
+            bringCommand.bringIntoView()
+        }
+    }
     val pickedItems = remember { mutableStateListOf<PendingUploadItem>() }
 
     LaunchedEffect(state.voiceTranscriptDraft) {
@@ -68,9 +85,12 @@ fun NewProjectScreen(
         }
     }
 
+    var replacing by remember { mutableStateOf(false) }
     val audioPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
+            pickedItems.removeAll { it.mediaType == "audio" }
             pickedItems.add(PendingUploadItem(uri, "audio", "Audio Track"))
+            if (replacing) choice = "song"
         }
     }
 
@@ -89,7 +109,7 @@ fun NewProjectScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding)
+                .padding(padding).consumeWindowInsets(padding).imePadding()
                 .padding(16.dp)
                 .verticalScroll(rememberScrollState()),
             verticalArrangement = Arrangement.spacedBy(14.dp)
@@ -112,10 +132,10 @@ fun NewProjectScreen(
                     Spacer(Modifier.width(4.dp))
                     Text("Videos/Photos")
                 }
-                OutlinedButton(onClick = { audioPicker.launch(arrayOf("audio/*")) }, modifier = Modifier.weight(1f)) {
+                OutlinedButton(onClick = { replacing = false; audioPicker.launch(arrayOf("audio/*")) }, modifier = Modifier.weight(1f)) {
                     Icon(Icons.Default.AudioFile, null)
                     Spacer(Modifier.width(4.dp))
-                    Text("Audio")
+                    Text("Background audio")
                 }
             }
             OutlinedButton(
@@ -162,15 +182,24 @@ fun NewProjectScreen(
                 }
             }
 
-            Text("3. Editing Instructions (English, Hindi, or Hinglish)", style = MaterialTheme.typography.titleMedium)
+            val missingSong = choice == "song" && pickedItems.none { it.mediaType == "audio" }
+            Text("3. Audio", style = MaterialTheme.typography.titleMedium)
+            AudioChoice(choice, { choice = it }) { replacing = true; audioPicker.launch(arrayOf("audio/*")) }
+            Text(when {
+                missingSong -> "Attach an audio file to replace the soundtrack."
+                choice == "song" -> "The attached song replaces all original sound."
+                choice == "" -> "Original voice stays unless your command changes it."
+                else -> "This selection overrides audio instructions and affects all source sound."
+            }, style = MaterialTheme.typography.bodySmall)
+            Text("4. Editing Instructions (English, Hindi, or Hinglish)", style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(
                 value = instruction,
                 onValueChange = {
                     instruction = it
                     onUpdateVoiceDraft(it)
                 },
-                label = { Text("e.g., Create a 30-second cinematic reel and keep my original voice same") },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp),
+                label = { Text("Editing command") },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp).bringIntoViewRequester(bringCommand).onFocusChanged { focused = it.isFocused },
                 maxLines = 5
             )
 
@@ -221,12 +250,12 @@ fun NewProjectScreen(
                         aspectRatio,
                         selectedBrandId,
                         pickedItems.toList(),
-                        instruction.ifBlank { "Create a professional engaging video and preserve my original voice" },
+                        audioInstruction(instruction.ifBlank { "Create a professional engaging video" }, choice),
                         if (state.recordedVoiceFile != null) "voice" else "text",
                         if (multiClipCount > 1) multiClipCount else null
                     )
                 },
-                enabled = !state.isBusy && pickedItems.isNotEmpty(),
+                enabled = !state.isBusy && !missingSong && pickedItems.any { it.mediaType == "video" || it.mediaType == "image" },
                 modifier = Modifier.fillMaxWidth().height(54.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = VioletPrimary)

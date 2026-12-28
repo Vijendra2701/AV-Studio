@@ -12,6 +12,11 @@ def enforce_voice_preservation(plan: EditingPlanSchema) -> EditingPlanSchema:
     """
     policy: VoicePreservationPolicy = plan.voice_policy
 
+    if policy.restore_original_voice or not policy.voice_modification_requested:
+        policy.source_audio = "include"
+    else:
+        plan.preserve_original_voice = policy.preserve_original_voice = False
+
     if policy.restore_original_voice:
         # Bit-exact reversal of all pitch/tempo/EQ/profile modifications
         plan.preserve_original_voice = True

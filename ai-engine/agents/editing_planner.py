@@ -113,6 +113,41 @@ def build_editing_plan(
     Create a new EditingPlanSchema OR incrementally patch prior_plan for conversational revisions.
     Returns (validated_plan, human_change_summary).
     """
+    plan, summary = _base_plan(project_id, intent, direction, media_items, brand_profile, prior_plan, ancestor_plan)
+    choice = intent.audio_choice
+    if not choice:
+        if plan.voice_policy.source_audio == "replace" and intent.music_volume_delta == "mute":
+            plan.voice_policy.source_audio = "mute"
+        return plan, summary
+
+    # Rebuild audio from the immutable inputs, even on an incremental revision.
+    was_replaced = prior_plan is not None and prior_plan.voice_policy.source_audio == "replace"
+    if choice in {"mute", "song"} or was_replaced:
+        plan.operations = [op for op in plan.operations if not isinstance(op, BackgroundMusicOperation)]
+    policy = plan.voice_policy
+    policy.source_audio = {"mute": "mute", "song": "replace"}.get(choice, "include")
+    policy.restore_original_voice = choice == "original"
+    policy.voice_modification_requested = choice != "original"
+    policy.pitch_semitones = intent.pitch_semitones
+    policy.tempo_factor = 1.0
+    if choice == "song":
+        audio = [m for m in media_items if m["media_type"] == "audio"]
+        if not audio:
+            raise ValueError("Attach a song with the Audio button to replace the original soundtrack.")
+        plan.operations.append(BackgroundMusicOperation(
+            source="uploaded_audio", source_id=audio[-1]["id"], volume=1.0,
+            duck_under_speech=False, fade_in_seconds=0, fade_out_seconds=0))
+    message = {
+        "original": "Restored original audio.",
+        "mute": "Muted the entire soundtrack.",
+        "song": "Replaced original audio with the uploaded track.",
+        "deeper": "Lowered the source audio by 3 semitones.",
+        "higher": "Raised the source audio by 3 semitones.",
+    }[choice]
+    return enforce_voice_preservation(plan), message
+
+
+def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_plan, ancestor_plan):
     # Conversational Incremental Revision Path (preserves unaffected edits!)
     if prior_plan is not None and intent.is_revision:
         plan = prior_plan.model_copy(deep=True)
@@ -304,7 +339,7 @@ def build_editing_plan(
                 duck_under_speech=True,
             )
         )
-    elif (intent.music_requested or direction.creative_style in {"premium_cinematic", "product_commercial"}) and intent.music_volume_delta != "mute":
+    elif (intent.music_requested or not intent.audio_choice and direction.creative_style in {"premium_cinematic", "product_commercial"}) and intent.music_volume_delta != "mute":
         operations.append(
             BackgroundMusicOperation(
                 source="authorized_library",
