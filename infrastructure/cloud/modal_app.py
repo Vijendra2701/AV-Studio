@@ -108,11 +108,32 @@ class AVStudio:
                     stage_message="Recovering interrupted cloud job",
                 )
             )
+        media = Path(DATA) / "media"
+        media.mkdir(exist_ok=True)
+        probe = os.urandom(24)
+        (media / ".volume-check").write_bytes(probe)
+        self.verified_volume = False
         await self.persist()
+        # Read the committed version through the volume service, independently
+        # of the running container's local view. Do not reload an open SQLite DB.
+        try:
+            remote = b"".join([chunk async for chunk in volume.read_file.aio("media/.volume-check")])
+            db_file = Path(DATA) / "avstudio.sqlite3"
+            entries = await volume.listdir.aio("/")
+            if remote == probe and any(Path(e.path).name == db_file.name and e.size > 0 for e in entries):
+                self.verified_volume = (db_file, media, probe)
+        except Exception:
+            import logging
+            logging.exception("Could not verify committed Modal storage")
 
     async def persist(self):
         # One writer per deployment; serialize commits of the durable volume.
         async with self.commit_lock:
+            # Flush committed SQLite WAL pages before publishing a volume version.
+            from av_backend.database.session import get_engine
+            from sqlalchemy import text
+            async with get_engine().connect() as conn:
+                await conn.execute(text("PRAGMA wal_checkpoint(PASSIVE)"))
             await volume.commit.aio()
 
     @modal.method()
@@ -146,6 +167,7 @@ class AVStudio:
         from av_backend.workers.job_runner import job_coordinator
 
         api = create_app()
+        api.state.verified_volume = self.verified_volume
 
         async def enqueue(job_id: str):
             await self.persist()
@@ -246,15 +268,25 @@ def generate_preview(prompt: str, video: bool, width: int, height: int):
         pipe.scheduler = EulerDiscreteScheduler.from_config(
             pipe.scheduler.config, timestep_spacing="trailing", beta_schedule="linear")
         pipe.enable_vae_slicing()
-        frames = pipe(prompt, width=width, height=height, num_frames=16,
+        # Eight diffusion frames at preview resolution fit the free CPU deadline.
+        # Preserve the requested output aspect and duration during H.264 encoding.
+        w, h = {(448, 256): (256, 144), (256, 448): (144, 256),
+                (320, 320): (192, 192), (256, 320): (160, 200)}[(width, height)]
+        frames = pipe(prompt, width=w, height=h, num_frames=8,
                       guidance_scale=1.0, num_inference_steps=2).frames[0]
         import tempfile
         with tempfile.TemporaryDirectory() as temp:
             path = Path(temp) / "clip.mp4"
             subprocess.run(["ffmpeg", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
-                            "-s", f"{width}x{height}", "-framerate", "16/5", "-i", "-",
-                            "-vf", "fps=24", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                            "-s", f"{w}x{h}", "-framerate", "8/5", "-i", "-",
+                            "-vf", f"scale={width}:{height}:flags=lanczos,fps=24", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                             "-movflags", "+faststart", str(path)],
                            input=b"".join(frame.convert("RGB").tobytes() for frame in frames),
                            check=True, timeout=20)
+            # Reject truncated, static or undecodable clips before reporting success.
+            raw = subprocess.check_output(["ffmpeg", "-v", "error", "-xerror", "-i", str(path),
+                                           "-vf", "scale=32:32", "-pix_fmt", "gray",
+                                           "-f", "rawvideo", "-"], timeout=10)
+            if len(raw) != 120 * 1024 or len(set(raw[i:i+1024] for i in range(0, len(raw), 1024))) < 2:
+                raise RuntimeError("Expected five seconds of changing video frames")
             return path.read_bytes()
