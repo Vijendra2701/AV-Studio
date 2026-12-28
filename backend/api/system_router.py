@@ -29,7 +29,7 @@ async def health(request: Request) -> dict:
         database = (settings.av_database_url == f"sqlite+aiosqlite:///{db_path}"
                     and db_path.is_file() and db_path.stat().st_size > 0)
         storage = (settings.av_storage_backend == "local"
-                   and Path(settings.av_storage_root).resolve() == media_root
+                   and Path(settings.av_storage_root).resolve() == media_root.resolve()
                    and (media_root / ".volume-check").is_file()
                    and (media_root / ".volume-check").read_bytes() == probe)
     return {
