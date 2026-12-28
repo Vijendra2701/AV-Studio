@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import os
+from pathlib import Path
 import platform
 import shutil
 import subprocess
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Request
 
 from av_ai.providers.llm_provider import LLMProviderAdapter
 from av_backend.config import get_settings
@@ -16,14 +17,27 @@ router = APIRouter(prefix="/api/v1/system", tags=["System"])
 
 
 @router.api_route("/health", methods=["GET", "HEAD"])
-async def health() -> dict:
+async def health(request: Request) -> dict:
     settings = get_settings()
+    # Only the Modal bootstrap can attest a committed volume. A local
+    # SQLite file or a directory inside an ephemeral container is insufficient.
+    volume = getattr(request.app.state, "verified_volume", None)
+    database = not settings.av_database_url.startswith("sqlite")
+    storage = settings.av_storage_backend == "s3"
+    if volume:
+        db_path, media_root, probe = volume
+        database = (settings.av_database_url == f"sqlite+aiosqlite:///{db_path}"
+                    and db_path.is_file() and db_path.stat().st_size > 0)
+        storage = (settings.av_storage_backend == "local"
+                   and Path(settings.av_storage_root).resolve() == media_root
+                   and (media_root / ".volume-check").is_file()
+                   and (media_root / ".volume-check").read_bytes() == probe)
     return {
-        "status": "ok",
+        "status": "ok" if volume is None or (database and storage) else "degraded",
         "service": "av-studio-backend",
         "environment": settings.av_env,
-        "persistent_database": not settings.av_database_url.startswith("sqlite"),
-        "persistent_storage": settings.av_storage_backend == "s3",
+        "persistent_database": database,
+        "persistent_storage": storage,
     }
 
 
