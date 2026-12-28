@@ -1,0 +1,111 @@
+name: Apply AV Studio project controls 1.0.3
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/apply-project-controls.yml']
+permissions:
+  contents: write
+jobs:
+  update:
+    if: github.repository == 'Vijendra2701/AV-Studio'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply project controls and isolation tests
+        run: |
+          set -eu
+          base64 -d <<'PATCH' | gzip -d > /tmp/project.patch
+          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
+          pkEAAA==
+          PATCH
+          git apply --stat /tmp/project.patch
+          git apply --index /tmp/project.patch
+          git diff --cached --check
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git commit -m 'Manage one or all projects and clear conversations separately'
+          git push origin HEAD:main
