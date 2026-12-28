@@ -149,6 +149,7 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
                 {
                     "id": m.id,
                     "media_type": m.media_type,
+                    "original_filename": m.original_filename,
                     "duration_seconds": m.duration_seconds,
                     "width": m.width,
                     "height": m.height,
@@ -183,6 +184,13 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
             explicit_platform=payload.get("target_platform") or project.target_platform,
             explicit_aspect_ratio=payload.get("aspect_ratio") or project.aspect_ratio,
         )
+
+        if intent.use_cloud_track or (intent.music_action == "add" and not intent.track_name
+                and not intent.fresh_instrumental and not any(m["media_type"] == "audio" for m in media_dicts)):
+            from av_backend.services.cloud_music import find_track
+            latest = await find_track(db, user_id)
+            if latest:
+                media_dicts.append({"id": latest.id, "media_type": "cloud_music", "analysis_json": {}})
 
         # Load Brand Kit, Reference Style & User Preferences
         brand_dict: dict[str, Any] | None = None
@@ -267,8 +275,9 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
         music_file_path: Path | None = None
         for op in plan.operations:
             if isinstance(op, BackgroundMusicOperation):
-                if op.source == "uploaded_audio" and op.source_id and op.source_id in source_paths:
-                    music_file_path = source_paths[op.source_id][0]
+                if op.source in {"uploaded_audio", "generated_music"}:
+                    from av_backend.services.cloud_music import resolve_track
+                    music_file_path = await resolve_track(db, user_id, storage, source_paths, op)
                 else:
                     est_dur = plan.target_duration_seconds or sum(
                         (t.end_seconds - t.start_seconds) for t in plan.operations if t.type == "trim"

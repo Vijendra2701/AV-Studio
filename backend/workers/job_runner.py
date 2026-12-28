@@ -85,8 +85,9 @@ async def _run_export_job(db, job: ProcessingJob) -> None:
     music_path = None
     for op in plan.operations:
         if isinstance(op, BackgroundMusicOperation):
-            if op.source == "uploaded_audio" and op.source_id in source_paths:
-                music_path = source_paths[op.source_id][0]
+            if op.source in {"uploaded_audio", "generated_music"}:
+                from av_backend.services.cloud_music import resolve_track
+                music_path = await resolve_track(db, job.user_id, storage, source_paths, op)
             else:
                 music_path = synthesize_authorized_bgm_wav(work_dir / "exp_bgm.wav", mood=op.mood, duration_seconds=max(10.0, version.duration_seconds + 2.0))
             break

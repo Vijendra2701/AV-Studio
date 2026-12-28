@@ -12,11 +12,12 @@ from av_backend.schemas.editing_plan import EditingPlanSchema
 from av_video.rendering.renderer import execute_editing_plan
 
 
-def plan_for(text, prior=None, song=False):
+def plan_for(text, prior=None, song=False, extra=()):
     intent = asyncio.run(CommandUnderstandingAgent().parse(text, has_existing_plan=prior is not None))
     media = [dict(id="clip", media_type="video", duration_seconds=3.0, analysis_json={})]
     if song:
         media.append(dict(id="track", media_type="audio", duration_seconds=1.0))
+    media.extend(extra)
     direction = direct_creative_plan(intent, [])
     plan, _ = build_editing_plan("project", intent, direction, media, prior_plan=prior)
     return EditingPlanSchema.model_validate_json(plan.model_dump_json())
@@ -64,3 +65,29 @@ def test_rendered_audio_choices(tmp_path):
             assert spectrum[880] < spectrum[1760] * 0.01
         if hz == 0:
             assert abs(data).max() < 0.001
+
+
+def test_online_music_commands():
+    from av_backend.schemas.editing_plan import BackgroundMusicOperation
+    media = [dict(id="beach", media_type="audio", original_filename="Beach.wav", duration_seconds=1),
+             dict(id="other", media_type="audio", original_filename="Other.wav", duration_seconds=1),
+             dict(id="latest", media_type="cloud_music", analysis_json={})]
+
+    def music(plan):
+        return [op for op in plan.operations if isinstance(op, BackgroundMusicOperation)]
+
+    plan = plan_for('Use "Beach.wav" as background music', extra=media)
+    assert music(plan)[0].source_id == "beach" and plan.preserve_original_voice
+    plan = plan_for("Replace the original audio with my latest cloud track", extra=media)
+    assert music(plan)[0].source_id == "latest" and music(plan)[0].source == "generated_music"
+    assert plan.voice_policy.source_audio == "replace"
+    assert not music(plan_for("Remove the song", prior=plan))
+    assert not music(plan_for("Don't add music"))
+    assert music(plan_for("Generate energetic music", extra=media))[0].source_id is None
+    assert music(plan_for("Add a song and keep my voice", extra=media))[0].source_id == "other"
+    for cmd in ('Use "Missing.mp3" as background music', "Use my latest cloud track", "Add song https://example.org/a.mp3"):
+        try:
+            plan_for(cmd)
+        except ValueError:
+            continue
+        raise AssertionError(cmd)

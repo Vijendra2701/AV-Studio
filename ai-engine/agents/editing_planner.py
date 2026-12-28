@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from typing import Any
+from pathlib import Path
+from av_backend.security.validation import sanitize_filename
 
 from av_ai.agents.command_understanding import ParsedCommandIntent
 from av_ai.agents.creative_director import CreativeDirection, resolve_dimensions
@@ -100,6 +102,27 @@ def _select_highlight_clips(
     return clips
 
 
+def _pick_track(intent, media):
+    tracks = [item for item in media if item["media_type"] == "audio"]
+    cloud = [item for item in media if item["media_type"] == "cloud_music"]
+    if intent.track_name:
+        key = sanitize_filename(intent.track_name).casefold()
+        matches = [item for item in tracks if key in (
+            item.get("original_filename", "").casefold(), Path(item.get("original_filename", "")).stem.casefold())]
+        if not matches:
+            raise ValueError("Song not found. Attach the audio file, then use its filename in quotes.")
+        return matches[-1]
+    if intent.use_cloud_track:
+        if not cloud:
+            raise ValueError("Generate a track in AI Media Studio > Music first.")
+        return cloud[-1]
+    if intent.fresh_instrumental:
+        return None
+    if tracks:
+        return tracks[-1]
+    return cloud[-1] if cloud else None
+
+
 def build_editing_plan(
     project_id: str,
     intent: ParsedCommandIntent,
@@ -115,14 +138,28 @@ def build_editing_plan(
     """
     plan, summary = _base_plan(project_id, intent, direction, media_items, brand_profile, prior_plan, ancestor_plan)
     choice = intent.audio_choice
-    if not choice:
-        if plan.voice_policy.source_audio == "replace" and intent.music_volume_delta == "mute":
+    if intent.music_action == "remove":
+        plan.operations = [op for op in plan.operations if not isinstance(op, BackgroundMusicOperation)]
+        if plan.voice_policy.source_audio == "replace":
             plan.voice_policy.source_audio = "mute"
-        return plan, summary
+        summary = "Removed music."
+    track = None
+    if choice != "mute" and (intent.music_action == "add" or choice == "song"):
+        track = _pick_track(intent, media_items)
+    if intent.music_action == "add" and choice not in {"mute", "song"}:
+        plan.operations = [op for op in plan.operations if not isinstance(op, BackgroundMusicOperation)]
+        plan.operations.append(BackgroundMusicOperation(
+            source=("generated_music" if track["media_type"] == "cloud_music" else "uploaded_audio") if track else "authorized_library",
+            source_id=track["id"] if track else None, mood=direction.music_mood, volume=direction.music_volume))
+        if plan.voice_policy.source_audio != "include":
+            plan.voice_policy = VoicePreservationPolicy()
+        summary = "Mixed the selected track under the source audio." if track else "Added an original instrumental backing track."
+    if not choice:
+        return enforce_voice_preservation(plan), summary
 
     # Rebuild audio from the immutable inputs, even on an incremental revision.
     was_replaced = prior_plan is not None and prior_plan.voice_policy.source_audio == "replace"
-    if choice in {"mute", "song"} or was_replaced:
+    if choice in {"mute", "song"} or (was_replaced and intent.music_action != "add"):
         plan.operations = [op for op in plan.operations if not isinstance(op, BackgroundMusicOperation)]
     policy = plan.voice_policy
     policy.source_audio = {"mute": "mute", "song": "replace"}.get(choice, "include")
@@ -131,16 +168,16 @@ def build_editing_plan(
     policy.pitch_semitones = intent.pitch_semitones
     policy.tempo_factor = 1.0
     if choice == "song":
-        audio = [m for m in media_items if m["media_type"] == "audio"]
-        if not audio:
+        if not track:
             raise ValueError("Attach a song with the Audio button to replace the original soundtrack.")
         plan.operations.append(BackgroundMusicOperation(
-            source="uploaded_audio", source_id=audio[-1]["id"], volume=1.0,
+            source="generated_music" if track["media_type"] == "cloud_music" else "uploaded_audio",
+            source_id=track["id"], volume=1.0,
             duck_under_speech=False, fade_in_seconds=0, fade_out_seconds=0))
     message = {
         "original": "Restored original audio.",
         "mute": "Muted the entire soundtrack.",
-        "song": "Replaced original audio with the uploaded track.",
+        "song": "Replaced original audio with the selected track.",
         "deeper": "Lowered the source audio by 3 semitones.",
         "higher": "Raised the source audio by 3 semitones.",
     }[choice]

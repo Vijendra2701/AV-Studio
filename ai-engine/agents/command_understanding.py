@@ -44,6 +44,10 @@ class ParsedCommandIntent:
     music_volume_delta: str | None = None  # softer | louder | mute | none
     music_mood: str | None = None
     audio_choice: str | None = None
+    track_name: str | None = None
+    use_cloud_track: bool = False
+    fresh_instrumental: bool = False
+    music_action: str | None = None
     preserve_original_voice: bool = True
     voice_modification_requested: bool = False
     restore_original_voice: bool = False
@@ -308,7 +312,7 @@ class CommandUnderstandingAgent:
             intent.audio_choice = choice[1]
         elif re.search(r"(?:do not|don't|dont|never) (?:change|alter|replace|mute|remove|lower|raise).{0,26}(?:voice|audio|sound|song|music)|(?:keep|preserve|restore|retain).{0,20}(?:voice|original audio|original sound)|voice same|voice mat bad|voice change mat|awaz change mat|awaz mat bad|आवाज़ मत बदल", words) or intent.restore_original_voice:
             intent.audio_choice = "original"
-        elif re.search(r"\breplace\b.{0,65}\b(song|music|track|audio file|mp3)\b|(?:voice|audio|sound).{0,35}(?:instead|ki jagah|replace).{0,20}(?:song|music|gana|gaana)|(?:song|music) instead of .{0,15}(?:voice|audio)|(?:remove|mute).{0,25}(?:voice|audio).{0,30}(?:song|music)|(?:आवाज|आवाज़).{0,18}गाना", words):
+        elif re.search(r"\breplace\b(?! (?:the )?(?:background )?(?:song|music|track)).{0,65}\b(song|music|track|audio file|mp3)\b|(?:voice|audio|sound).{0,35}(?:instead|ki jagah|replace).{0,20}(?:song|music|gana|gaana)|(?:song|music) instead of .{0,15}(?:voice|audio)|(?:remove|mute).{0,25}(?:voice|audio).{0,30}(?:song|music)|(?:आवाज|आवाज़).{0,18}गाना", words):
             intent.audio_choice = "song"
         elif re.search(r"\b(?:mute|silence|remove) (?:the |my |original |video )*(?:voice|audio|sound|video)\b|^mute$|(?:voice|awaz|awaaz|audio) (?:hata|mute|band)|आवा[जज़]+़? हट", words):
             intent.audio_choice = "mute"
@@ -321,4 +325,41 @@ class CommandUnderstandingAgent:
             intent.voice_modification_requested = not intent.restore_original_voice
             intent.preserve_original_voice = intent.restore_original_voice
             intent.pitch_semitones = {"higher": 3.0, "deeper": -3.0}.get(intent.audio_choice, 0.0)
+        # Song names are matched against this project's uploads. Never fetch a
+        # command-supplied URL or use the text as a filesystem path.
+        music_words = re.sub(r"audio choice:.*$", "", words).strip()
+        named = re.search(r'["“]([^"”]{1,180})["”]', music_words)
+        file_name = re.search(r'(?<![\w.])([\w.-]+\.(?:mp3|wav|m4a|flac|ogg|aac))\b', music_words)
+        cloud = re.search(r"\b(?:latest|last|cloud|generated|library) (?:cloud |generated )?(?:track|music|song|instrumental)\b", music_words)
+        mentions_music = re.search(r"\b(?:song|music|bgm|track|instrumental|gaana|gana)\b|गाना|म्यूजिक|संगीत", music_words)
+        if mentions_music or file_name or re.search(r"youtube\.com|youtu\.be|spotify\.com", music_words):
+            if re.search(r"\b(?:mute|remove|stop|delete|no|without|(?:do not|don't|dont|never) (?:add|play|use)) (?:the |a |any |background |added )*(?:song|music|bgm|track)\b|(?:music|song|gana) hata|गाना हट|(?:music|song|gana) mat lagao", music_words):
+                intent.music_action = "remove"
+                intent.music_volume_delta = "mute"
+                intent.music_requested = False
+            elif not re.search(r"\b(?:do not|don't|dont|never) (?:add|use|replace|change|play)\b|mat lagao", music_words):
+                if re.search(r"https?://|youtube\.com|youtu\.be|spotify\.com", music_words):
+                    raise ValueError("Attach a song you have permission to use. Streaming links are not audio files.")
+                if named and re.search(r'(?:song|music|track|bgm|use|add|play|with)\s*(?:named |called )?["“]', music_words):
+                    intent.track_name = named[1]
+                elif file_name:
+                    intent.track_name = file_name[1]
+                intent.use_cloud_track = bool(cloud and not intent.track_name)
+                intent.fresh_instrumental = bool(re.search(r"\b(?:generate|compose|create|new instrumental)\b", music_words) and not intent.track_name and not cloud)
+                for mood in ("ambient", "emotional", "energetic", "relaxing", "corporate", "cinematic"):
+                    if re.search(rf"\b{mood}\b", music_words):
+                        intent.music_mood = mood
+                        break
+                if not choice and intent.audio_choice != "original" and re.search(r"\breplace\b.{0,25}(?:voice|audio|sound)\b.{0,15}\bwith\b|\binstead of (?:the |my )?(?:voice|audio|sound)", music_words) and not re.search(r"replace (?:the )?(?:background )?(?:song|music|track)", music_words):
+                    intent.audio_choice = "song"
+                    intent.voice_modification_requested = True
+                    intent.preserve_original_voice = False
+                    intent.restore_original_voice = False
+                if intent.audio_choice == "song" or intent.track_name or cloud or intent.fresh_instrumental or re.search(
+                    r"\b(?:add|play|use|put|mix|include|insert|generate|compose|lagao|laga do|daalo|dalo)\b|गाना लग|संगीत डाल", music_words
+                ):
+                    intent.music_action = "add"
+                    intent.music_requested = True
+                elif intent.music_volume_delta in {"softer", "louder"} and has_existing_plan:
+                    intent.revision_scope = "music_only"
         return intent
