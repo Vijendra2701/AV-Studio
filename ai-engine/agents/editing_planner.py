@@ -6,17 +6,23 @@ from typing import Any
 from pathlib import Path
 from av_backend.security.validation import sanitize_filename
 
+from av_ai.agents.broll_agent import extract_broll_cues
 from av_ai.agents.command_understanding import ParsedCommandIntent
 from av_ai.agents.creative_director import CreativeDirection, resolve_dimensions
+from av_ai.agents.meme_agent import plan_meme_operations
+from av_ai.agents.sound_effect_agent import plan_sound_effect_operations
 from av_audio.voice_preservation.guard import enforce_voice_preservation
 from av_backend.schemas.editing_plan import (
     BackgroundMusicOperation,
+    BrollOverlayOperation,
     ColorGradeOperation,
     EditingPlanSchema,
     ExportSpec,
     GenerateSubtitlesOperation,
     KeyframeAnimationOperation,
     LogoOverlayOperation,
+    MemeEffectOperation,
+    SoundEffectOperation,
     TextOverlayOperation,
     TransformOperation,
     TransitionOperation,
@@ -105,6 +111,7 @@ def _select_highlight_clips(
 def _pick_track(intent, media):
     tracks = [item for item in media if item["media_type"] == "audio"]
     cloud = [item for item in media if item["media_type"] == "cloud_music"]
+    internet = [item for item in media if item["media_type"] == "internet_music"]
     if intent.track_name:
         key = sanitize_filename(intent.track_name).casefold()
         matches = [item for item in tracks if key in (
@@ -118,9 +125,20 @@ def _pick_track(intent, media):
         return cloud[-1]
     if intent.fresh_instrumental:
         return None
+    if internet:
+        return internet[-1]
     if tracks:
         return tracks[-1]
     return cloud[-1] if cloud else None
+
+
+def _track_source_type(track: dict[str, Any]) -> str:
+    mtype = track.get("media_type")
+    if mtype == "cloud_music":
+        return "generated_music"
+    if mtype == "internet_music":
+        return "internet_verified"
+    return "uploaded_audio"
 
 
 def build_editing_plan(
@@ -149,11 +167,44 @@ def build_editing_plan(
     if intent.music_action == "add" and choice not in {"mute", "song"}:
         plan.operations = [op for op in plan.operations if not isinstance(op, BackgroundMusicOperation)]
         plan.operations.append(BackgroundMusicOperation(
-            source=("generated_music" if track["media_type"] == "cloud_music" else "uploaded_audio") if track else "authorized_library",
-            source_id=track["id"] if track else None, mood=direction.music_mood, volume=direction.music_volume))
+            source=_track_source_type(track) if track else "authorized_library",
+            source_id=track["id"] if track else None,
+            external_asset_id=track.get("external_asset_id") if track else None,
+            licence_record_id=track.get("licence_record_id") if track else None,
+            search_query=intent.music_search_query,
+            mood=direction.music_mood if direction.music_mood in {"cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing", "romantic", "sad", "happy", "motivational", "comedy"} else "cinematic",
+            volume=direction.music_volume,
+        ))
         if plan.voice_policy.source_audio != "include":
             plan.voice_policy = VoicePreservationPolicy()
+        if "music" not in plan.requested_operations_tags:
+            plan.requested_operations_tags.append("music")
         summary = "Mixed the selected track under the source audio." if track else "Added an original instrumental backing track."
+
+    # Add autonomous SFX / B-roll / Meme operations requested in the command
+    total_dur = sum((t.end_seconds - t.start_seconds) / t.speed for t in plan.operations if isinstance(t, TrimOperation)) or 5.0
+    analyses = [m.get("analysis_json") or {} for m in media_items]
+    sfx_ops = plan_sound_effect_operations(intent, total_dur)
+    meme_ops, meme_sfx = plan_meme_operations(intent, analyses, total_dur)
+    broll_ops = extract_broll_cues(intent, analyses, total_dur)
+
+    if sfx_ops or meme_sfx:
+        plan.operations = [op for op in plan.operations if not isinstance(op, SoundEffectOperation)]
+        plan.operations.extend(sfx_ops)
+        plan.operations.extend(meme_sfx)
+        if "sfx" not in plan.requested_operations_tags:
+            plan.requested_operations_tags.append("sfx")
+    if meme_ops:
+        plan.operations = [op for op in plan.operations if not isinstance(op, MemeEffectOperation)]
+        plan.operations.extend(meme_ops)
+        if "meme" not in plan.requested_operations_tags:
+            plan.requested_operations_tags.append("meme")
+    if broll_ops:
+        plan.operations = [op for op in plan.operations if not isinstance(op, BrollOverlayOperation)]
+        plan.operations.extend(broll_ops)
+        if "broll" not in plan.requested_operations_tags:
+            plan.requested_operations_tags.append("broll")
+
     if not choice:
         return enforce_voice_preservation(plan), summary
 
@@ -166,20 +217,28 @@ def build_editing_plan(
     policy.restore_original_voice = choice == "original"
     policy.voice_modification_requested = choice != "original"
     policy.pitch_semitones = intent.pitch_semitones
+    policy.voice_style = intent.voice_style if choice != "original" else "none"
     policy.tempo_factor = 1.0
     if choice == "song":
         if not track:
             raise ValueError("Attach a song with the Audio button to replace the original soundtrack.")
         plan.operations.append(BackgroundMusicOperation(
-            source="generated_music" if track["media_type"] == "cloud_music" else "uploaded_audio",
-            source_id=track["id"], volume=1.0,
+            source=_track_source_type(track),
+            source_id=track["id"],
+            external_asset_id=track.get("external_asset_id"),
+            licence_record_id=track.get("licence_record_id"),
+            volume=1.0,
             duck_under_speech=False, fade_in_seconds=0, fade_out_seconds=0))
+        if "music_replace" not in plan.requested_operations_tags:
+            plan.requested_operations_tags.append("music_replace")
+    elif choice in {"deeper", "higher"} and "voice_change" not in plan.requested_operations_tags:
+        plan.requested_operations_tags.append("voice_change")
     message = {
         "original": "Restored original audio.",
         "mute": "Muted the entire soundtrack.",
         "song": "Replaced original audio with the selected track.",
-        "deeper": "Lowered the source audio by 3 semitones.",
-        "higher": "Raised the source audio by 3 semitones.",
+        "deeper": "Transformed voice pitch/style (lower/custom)." if intent.voice_style in {"none", "deeper"} else f"Applied {intent.voice_style.replace('_', ' ')} voice style.",
+        "higher": "Raised vocal pitch (+3 semitones) / bright vocal style.",
     }[choice]
     return enforce_voice_preservation(plan), message
 
@@ -396,6 +455,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         noise_reduction=intent.noise_reduction,
         echo_reduction=intent.echo_reduction,
         eq_preset=intent.voice_eq_preset or "none",
+        voice_style=intent.voice_style if intent.voice_style in {"none", "deeper", "higher", "female_style", "male_style", "cartoon", "robotic", "narrator_pro", "narrator_documentary", "narrator_funny"} else "none",
     )
 
     plan = EditingPlanSchema(
@@ -409,6 +469,10 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         resolution=resolution,
         preserve_original_media=True,
         preserve_original_voice=True,
+        internet_search_enabled=intent.internet_search_enabled,
+        strict_cc0_only=intent.strict_cc0_only,
+        auto_select_media=intent.auto_select_media,
+        auto_sync_media=intent.auto_sync_media,
         voice_policy=voice_policy,
         operations=operations,
         export=ExportSpec(),

@@ -1,0 +1,1 @@
+"""Internet media provider adapters."""

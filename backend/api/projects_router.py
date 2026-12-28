@@ -28,6 +28,7 @@ from av_backend.schemas.api_models import (
     ConversationMessageResponse,
     EditInstructionRequest,
     FeedbackRequest,
+    MediaLicenceRecordResponse,
     ProcessingJobResponse,
     ProjectCreateRequest,
     ProjectResponse,
@@ -35,6 +36,10 @@ from av_backend.schemas.api_models import (
 )
 from av_backend.schemas.editing_plan import EditingPlanSchema
 from av_backend.security.signing import build_signed_media_url, verify_media_signature
+from av_backend.services.asset_manager import (
+    get_project_sources_and_licences,
+    prune_unreferenced_external_assets,
+)
 from av_backend.services.storage_service import StorageService
 from av_backend.workers.job_runner import job_coordinator
 
@@ -186,6 +191,8 @@ async def _remove_selected(db, user_id, ids, history_only):
                        resource_id=next(iter(ids)) if len(ids) == 1 else None,
                        details={"count": len(ids)})
     await db.execute(delete(Project).where(Project.user_id == user_id, Project.id.in_(ids)))
+    await db.flush()
+    await prune_unreferenced_external_assets(db, storage, user_id=user_id)
     await db.commit()
     # File keys are unique per asset. Only release files after database commit.
     for key in keys:
@@ -267,6 +274,12 @@ async def start_autonomous_edit(
                 "brand_profile_id": payload.brand_profile_id or proj.brand_profile_id,
                 "reference_style_id": payload.reference_style_id or proj.reference_style_id,
                 "force_fresh": clip_count > 1,
+                "internet_search_enabled": payload.internet_search_enabled,
+                "strict_cc0_only": payload.strict_cc0_only,
+                "auto_select_media": payload.auto_select_media,
+                "preserve_original_voice": payload.preserve_original_voice,
+                "auto_sync_media": payload.auto_sync_media,
+                "audio_preference": payload.audio_preference,
             },
         )
         db.add(job)
@@ -409,6 +422,19 @@ async def get_conversation(
         )
         for r in rows
     ]
+
+
+@router.get("/{project_id}/licences", response_model=list[MediaLicenceRecordResponse])
+async def get_project_licences(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> list[MediaLicenceRecordResponse]:
+    proj = await db.scalar(select(Project).where(Project.id == project_id, Project.user_id == user.id))
+    if not proj:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+    rows = await get_project_sources_and_licences(db, user_id=user.id, project_id=proj.id)
+    return [MediaLicenceRecordResponse(**row) for row in rows]
 
 
 @router.get("/{project_id}/versions/{version_id}/stream")

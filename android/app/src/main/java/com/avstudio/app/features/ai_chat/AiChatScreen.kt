@@ -1,42 +1,67 @@
 package com.avstudio.app.features.ai_chat
 
-import androidx.compose.foundation.horizontalScroll
-import com.avstudio.app.AudioChoice
-import com.avstudio.app.audioInstruction
-import android.net.Uri
 import android.Manifest
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
-import com.avstudio.app.AppUiState
+import com.avstudio.app.*
 import com.avstudio.core.model.ConversationMessageDto
 import com.avstudio.core.model.ProcessingJobDto
 import com.avstudio.core.ui.VioletAccent
 import com.avstudio.core.ui.VioletPrimary
 
-@OptIn(ExperimentalMaterial3Api::class)
+private fun friendlyStageLabel(stage: String): String = when (stage) {
+    "queued" -> "Queued for AI processing..."
+    "analyzing_media" -> "Analysing your video & audio..."
+    "understanding_instructions" -> "Understanding your command..."
+    "searching_internet" -> "Searching approved internet sources..."
+    "checking_licences" -> "Checking copyright & media licences..."
+    "downloading_assets" -> "Downloading verified assets..."
+    "creating_plan" -> "Planning scenes, music & effects..."
+    "generating_assets" -> "Synchronising music, SFX & visuals..."
+    "editing_video" -> "Rendering your edited video..."
+    "self_correcting" -> "Refining edits for quality..."
+    "checking_quality" -> "Verifying output streams & quality..."
+    "completed" -> "Your edited video is ready."
+    else -> stage.replace('_', ' ').replaceFirstChar { it.uppercase() }
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun AiChatScreen(
     state: AppUiState,
     onBack: () -> Unit,
-    onSendInstruction: (String, String, Uri?) -> Unit,
+    onSendInstruction: (String, String, Uri?, InternetMediaOptions, String) -> Unit,
     onOpenPreview: () -> Unit,
     onOpenExport: () -> Unit,
     onRestoreVersion: (String) -> Unit,
     onCancelJob: () -> Unit,
+    onRetryJob: () -> Unit,
     onStartVoiceRecord: () -> Unit,
     onStopVoiceRecord: () -> Unit,
     onUpdateVoiceDraft: (String) -> Unit
@@ -45,13 +70,32 @@ fun AiChatScreen(
     var commandText by remember { mutableStateOf("") }
     var choice by remember(state.activeProject?.id) { mutableStateOf("") }
     var song by remember(state.activeProject?.id) { mutableStateOf<Uri?>(null) }
+    var internetOptions by remember(state.activeProject?.id) { mutableStateOf(InternetMediaOptions()) }
+
+    val listState = rememberLazyListState()
+    val focusRequester = remember { FocusRequester() }
+    val bringCommandIntoView = remember { BringIntoViewRequester() }
+    var commandFocused by remember { mutableStateOf(false) }
+    val imeBottom = WindowInsets.ime.getBottom(LocalDensity.current)
+
+    LaunchedEffect(commandFocused, imeBottom, state.conversation.size) {
+        if (commandFocused || imeBottom > 0) {
+            withFrameNanos { }
+            bringCommandIntoView.bringIntoView()
+            if (state.conversation.isNotEmpty()) {
+                listState.animateScrollToItem(state.conversation.size)
+            }
+        }
+    }
+
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) {
             song = uri
             choice = "song"
         }
     }
-    val missingSong = choice == "song" && song == null && state.projectMedia.none { it.mediaType == "audio" }
+    val hasLocalAudio = song != null || state.projectMedia.any { it.mediaType == "audio" }
+    val missingSong = choice == "song" && !hasLocalAudio && !internetOptions.autoSearchInternet
     val activeVersion = state.projectVersions.firstOrNull { it.id == state.activeProject?.activeVersionId }
         ?: state.projectVersions.firstOrNull()
 
@@ -88,22 +132,31 @@ fun AiChatScreen(
             )
         }
     ) { padding ->
-        Column(modifier = Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding).imePadding()) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(padding)
+                .consumeWindowInsets(padding)
+                .navigationBarsPadding()
+                .imePadding()
+        ) {
             val job = state.activeJob
             val running = job?.status == "running" || job?.status == "queued"
             LazyColumn(
+                state = listState,
                 modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 item {
-                    Column {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (job != null && (job.status == "queued" || job.status == "running" || job.status == "failed")) {
-                            ProcessingProgressCard(job = job, onCancel = onCancelJob)
+                            ProcessingProgressCard(job = job, onCancel = onCancelJob, onRetry = onRetryJob)
                         }
 
                         if (activeVersion != null) {
                             ElevatedCard(
-                                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp),
+                                modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(16.dp)
                             ) {
                                 Row(
@@ -130,9 +183,11 @@ fun AiChatScreen(
                             }
                         }
 
+                        MediaLicencesCard(licences = state.projectLicences)
+
                         if (state.projectVersions.size > 1) {
                             Row(
-                                modifier = Modifier.fillMaxWidth().horizontalScroll(androidx.compose.foundation.rememberScrollState()).padding(horizontal = 14.dp, vertical = 4.dp),
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 state.projectVersions.take(5).forEach { v ->
@@ -145,7 +200,7 @@ fun AiChatScreen(
                             }
                         }
 
-                    state.errorBanner?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                        state.errorBanner?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                     }
                 }
                 items(state.conversation) { msg ->
@@ -153,14 +208,41 @@ fun AiChatScreen(
                 }
             }
 
-            Surface(tonalElevation = 3.dp, modifier = Modifier.fillMaxWidth()) {
-                Column(Modifier.padding(horizontal = 10.dp)) {
+            Surface(
+                tonalElevation = 3.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .bringIntoViewRequester(bringCommandIntoView)
+            ) {
+                Column(
+                    modifier = Modifier
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                        .heightIn(max = 310.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    InternetMediaOptionsCard(
+                        options = internetOptions,
+                        onChange = { internetOptions = it },
+                        defaultExpanded = false
+                    )
                     AudioChoice(choice, { choice = it }) { picker.launch(arrayOf("audio/*")) }
-                    if (missingSong) Text("Attach a song before sending.", color = MaterialTheme.colorScheme.error)
-                    else if (choice == "song") Text(if (song != null) "New track selected" else "Using latest attached track", style = MaterialTheme.typography.labelSmall)
+                    if (missingSong) {
+                        Text("Attach an audio file or enable Internet search.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
+                    } else if (choice == "song") {
+                        Text(
+                            when {
+                                song != null -> "New track attached"
+                                hasLocalAudio -> "Using attached track"
+                                else -> "AI will search verified copyright-free music online"
+                            },
+                            style = MaterialTheme.typography.labelSmall,
+                            color = VioletAccent
+                        )
+                    }
                     Row(
-                        modifier = Modifier.padding(bottom = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                        modifier = Modifier.padding(bottom = 4.dp),
+                        verticalAlignment = Alignment.Bottom
                     ) {
                         IconButton(onClick = {
                             if (state.isRecordingVoice) {
@@ -182,16 +264,30 @@ fun AiChatScreen(
                                 commandText = it
                                 onUpdateVoiceDraft(it)
                             },
-                            placeholder = { Text("Ask AI to revise (e.g., Make music softer)...") },
-                            modifier = Modifier.weight(1f),
-                            maxLines = 3
+                            placeholder = { Text("Tell AI how to edit (English, Hindi, Hinglish)...") },
+                            modifier = Modifier
+                                .weight(1f)
+                                .focusRequester(focusRequester)
+                                .onFocusChanged { commandFocused = it.isFocused },
+                            minLines = 1,
+                            maxLines = 5
                         )
                         Spacer(Modifier.width(8.dp))
                         FilledIconButton(
                             onClick = {
                                 if (commandText.isNotBlank() || choice.isNotBlank()) {
                                     val mode = if (state.recordedVoiceFile != null) "voice" else "text"
-                                    onSendInstruction(audioInstruction(commandText, choice), mode, if (choice == "song") song else null)
+                                    val cmd = audioInstruction(
+                                        commandText.ifBlank { "Apply selected audio edit" },
+                                        choice
+                                    )
+                                    onSendInstruction(
+                                        cmd,
+                                        mode,
+                                        if (choice == "song") song else null,
+                                        internetOptions,
+                                        audioPreferenceParam(choice)
+                                    )
                                     choice = ""
                                     song = null
                                     onUpdateVoiceDraft("")
@@ -210,26 +306,28 @@ fun AiChatScreen(
 }
 
 @Composable
-private fun ProcessingProgressCard(job: ProcessingJobDto, onCancel: () -> Unit) {
+private fun ProcessingProgressCard(job: ProcessingJobDto, onCancel: () -> Unit, onRetry: () -> Unit) {
     Card(
-        modifier = Modifier.fillMaxWidth().padding(14.dp),
+        modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = VioletPrimary.copy(alpha = 0.14f)),
         shape = RoundedCornerShape(16.dp)
     ) {
-        Column(modifier = Modifier.padding(14.dp)) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text("AI Stage: ${job.currentStage.replace('_', ' ')}", style = MaterialTheme.typography.titleMedium)
+                Text(friendlyStageLabel(job.currentStage), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
                 if (job.status == "queued" || job.status == "running") {
                     TextButton(onClick = onCancel) { Text("Cancel") }
+                } else if (job.status == "failed") {
+                    TextButton(onClick = onRetry) { Text("Retry") }
                 }
             }
             Text(job.stageMessage, style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.height(8.dp))
             val pct = job.progressPercent
             if (job.status == "failed") {
                 Text(job.errorMessage ?: "Processing failed", color = MaterialTheme.colorScheme.error)
             } else if (pct != null) {
                 LinearProgressIndicator(progress = { (pct / 100.0).toFloat().coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                Text("${pct.toInt()}%", style = MaterialTheme.typography.labelSmall, color = VioletAccent)
             } else {
                 LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
             }

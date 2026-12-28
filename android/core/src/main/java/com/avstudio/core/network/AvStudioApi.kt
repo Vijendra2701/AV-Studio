@@ -113,6 +113,9 @@ interface AvStudioApi {
     @GET("api/v1/projects/{projectId}/conversation")
     suspend fun getConversation(@Path("projectId") projectId: String): List<ConversationMessageDto>
 
+    @GET("api/v1/projects/{projectId}/licences")
+    suspend fun listProjectLicences(@Path("projectId") projectId: String): List<MediaLicenceRecordDto>
+
     // Jobs
     @GET("api/v1/jobs")
     suspend fun listJobs(@Query("project_id") projectId: String? = null): List<ProcessingJobDto>

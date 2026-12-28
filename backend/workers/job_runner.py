@@ -19,14 +19,23 @@ from av_backend.database.models import (
     BrandProfile,
     EditingPlan,
     ExportFile,
+    ExternalMediaAsset,
     ProcessingJob,
     Project,
+    ProjectConversation,
     ProjectVersion,
     ReferenceStyleProfile,
     SourceMedia,
 )
 from av_backend.database.session import session_scope
-from av_backend.schemas.editing_plan import BackgroundMusicOperation, EditingPlanSchema, ExportSpec
+from av_backend.schemas.editing_plan import (
+    BackgroundMusicOperation,
+    BrollOverlayOperation,
+    EditingPlanSchema,
+    ExportSpec,
+    SoundEffectOperation,
+)
+from av_backend.services.asset_manager import get_locked_project_asset
 from av_backend.services.storage_service import StorageService
 from av_video.rendering.renderer import execute_editing_plan
 from av_video.subtitles.subtitle_builder import SubtitleSegment, SubtitleWord
@@ -85,12 +94,45 @@ async def _run_export_job(db, job: ProcessingJob) -> None:
     music_path = None
     for op in plan.operations:
         if isinstance(op, BackgroundMusicOperation):
+            if op.external_asset_id:
+                ext_row = await db.get(ExternalMediaAsset, op.external_asset_id)
+                if ext_row and ext_row.user_id == job.user_id and ext_row.storage_key:
+                    cand = storage.resolve_key(ext_row.storage_key)
+                    if cand.is_file():
+                        music_path = cand
+                        break
             if op.source in {"uploaded_audio", "generated_music"}:
                 from av_backend.services.cloud_music import resolve_track
                 music_path = await resolve_track(db, job.user_id, storage, source_paths, op)
             else:
-                music_path = synthesize_authorized_bgm_wav(work_dir / "exp_bgm.wav", mood=op.mood, duration_seconds=max(10.0, version.duration_seconds + 2.0))
+                locked = await get_locked_project_asset(db, storage, user_id=job.user_id, project_id=exp_row.project_id, role="bgm")
+                if locked:
+                    music_path = locked[1]
+                else:
+                    music_path = synthesize_authorized_bgm_wav(work_dir / "exp_bgm.wav", mood=op.mood if op.mood in {"cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing"} else "cinematic", duration_seconds=max(10.0, version.duration_seconds + 2.0))
             break
+
+    sfx_paths: dict[str, Path] = {}
+    broll_paths: dict[str, Path] = {}
+    for op in plan.operations:
+        if isinstance(op, SoundEffectOperation):
+            if op.external_asset_id:
+                ext_row = await db.get(ExternalMediaAsset, op.external_asset_id)
+                if ext_row and ext_row.user_id == job.user_id and ext_row.storage_key:
+                    cand = storage.resolve_key(ext_row.storage_key)
+                    if cand.is_file():
+                        sfx_paths[op.query] = cand
+            elif op.source_path and Path(op.source_path).is_file():
+                sfx_paths[op.query] = Path(op.source_path)
+        elif isinstance(op, BrollOverlayOperation):
+            if op.external_asset_id:
+                ext_row = await db.get(ExternalMediaAsset, op.external_asset_id)
+                if ext_row and ext_row.user_id == job.user_id and ext_row.storage_key:
+                    cand = storage.resolve_key(ext_row.storage_key)
+                    if cand.is_file():
+                        broll_paths[op.keyword] = cand
+            elif op.source_path and Path(op.source_path).is_file():
+                broll_paths[op.keyword] = Path(op.source_path)
 
     logo_path = None
     if exp_row.has_watermark:
@@ -108,6 +150,8 @@ async def _run_export_job(db, job: ProcessingJob) -> None:
         subtitle_segments=transcript_segments or None,
         music_file_path=music_path,
         logo_file_path=logo_path,
+        sfx_paths=sfx_paths,
+        broll_paths=broll_paths,
         audio_filter_chain=build_voice_audio_filter_chain(plan.voice_policy),
         ffmpeg_bin=settings.ffmpeg_path,
         ffprobe_bin=settings.ffprobe_path,
@@ -205,7 +249,8 @@ async def execute_job_by_id(job_id: str) -> None:
                 j = await err_db.scalar(select(ProcessingJob).where(ProcessingJob.id == job_id))
                 if j:
                     j.retry_count += 1
-                    if j.retry_count < j.max_retries and j.status != "cancelled":
+                    deterministic_err = isinstance(exc, ValueError)
+                    if not deterministic_err and j.retry_count < j.max_retries and j.status != "cancelled":
                         j.status = "queued"
                         j.current_stage = "retrying"
                         j.stage_message = f"Retrying after error (attempt {j.retry_count + 1}/{j.max_retries}): {str(exc)[:180]}"
@@ -217,8 +262,17 @@ async def execute_job_by_id(job_id: str) -> None:
                         j.stage_message = f"Processing failed: {str(exc)[:200]}"
                         if j.project_id:
                             p = await err_db.scalar(select(Project).where(Project.id == j.project_id))
-                            if p and p.status == "processing":
+                            if p and p.status in {"queued", "processing"}:
                                 p.status = "failed"
+                            if j.job_type in {"autonomous_edit", "revise"}:
+                                err_db.add(
+                                    ProjectConversation(
+                                        project_id=j.project_id,
+                                        user_id=j.user_id,
+                                        role="assistant",
+                                        message_text=f"Could not complete edit: {str(exc)}",
+                                    )
+                                )
                         if j.job_type == "export" and (j.payload_json or {}).get("export_id"):
                             ex = await err_db.scalar(select(ExportFile).where(ExportFile.id == j.payload_json["export_id"]))
                             if ex:

@@ -13,11 +13,14 @@ from PIL import Image, ImageDraw, ImageFont
 
 from av_backend.schemas.editing_plan import (
     BackgroundMusicOperation,
+    BrollOverlayOperation,
     ColorGradeOperation,
     EditingPlanSchema,
     KeyframeAnimationOperation,
     LogoOverlayOperation,
+    MemeEffectOperation,
     PictureInPictureOperation,
+    SoundEffectOperation,
     SplitScreenOperation,
     TextOverlayOperation,
     TransformOperation,
@@ -25,6 +28,7 @@ from av_backend.schemas.editing_plan import (
     TrimOperation,
     VideoEnhancementOperation,
 )
+from av_backend.services.meme_service import render_reaction_sticker_png
 from av_video.analysis.inspector import probe_media
 from av_video.effects.filter_builder import (
     build_color_grade_filters,
@@ -170,6 +174,8 @@ def execute_editing_plan(
     subtitle_segments: list[SubtitleSegment] | None = None,
     music_file_path: Path | None = None,
     logo_file_path: Path | None = None,
+    sfx_paths: dict[str, Path] | None = None,
+    broll_paths: dict[str, Path] | None = None,
     audio_filter_chain: str | None = None,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
@@ -198,15 +204,23 @@ def execute_editing_plan(
     text_ops = [op for op in plan.operations if isinstance(op, TextOverlayOperation)]
     logo_ops = [op for op in plan.operations if isinstance(op, LogoOverlayOperation)]
     music_ops = [op for op in plan.operations if isinstance(op, BackgroundMusicOperation)]
+    sfx_ops = [op for op in plan.operations if isinstance(op, SoundEffectOperation)]
+    broll_ops = [op for op in plan.operations if isinstance(op, BrollOverlayOperation)]
+    meme_ops = [op for op in plan.operations if isinstance(op, MemeEffectOperation)]
     source_audio = plan.voice_policy.source_audio
     if source_audio != "include" and not plan.voice_policy.voice_modification_requested:
         raise ValueError("Suppressing source audio requires explicit approval.")
     if source_audio == "replace":
-        track = source_paths.get(music_ops[0].source_id) if music_ops else None
-        if not track or track[1] != "audio" or not track[0].is_file() or track[0] != music_file_path:
-            raise ValueError("The selected replacement track is missing. Attach it again.")
+        if not music_ops:
+            raise ValueError("Replacement soundtrack operation missing.")
+        if not music_file_path or not music_file_path.is_file():
+            track = source_paths.get(music_ops[0].source_id) if music_ops[0].source_id else None
+            if not track or not track[0].is_file():
+                raise ValueError("The selected replacement track is missing. Attach it again.")
+            music_file_path = track[0]
     if source_audio == "mute":
         music_ops = []
+        sfx_ops = []
     heard_source = False
     pip_ops = [op for op in plan.operations if isinstance(op, PictureInPictureOperation)]
     split_ops = [op for op in plan.operations if isinstance(op, SplitScreenOperation)]
@@ -557,6 +571,79 @@ def execute_editing_plan(
         )
         cur_v = f"[v_txt_{ti}]"
 
+    # Optional Autonomous Internet B-Roll / Speech-Matched Images & Videos
+    for bi, bop in enumerate(broll_ops[:4]):
+        bpath = Path(bop.source_path) if bop.source_path else ((broll_paths or {}).get(bop.keyword) if broll_paths else None)
+        if not bpath or not bpath.is_file():
+            continue
+        start_t = max(0.0, min(bop.start_seconds, max(0.1, total_dur - 0.3)))
+        end_t = max(start_t + 0.3, min(bop.end_seconds, total_dur))
+        span_t = max(0.3, end_t - start_t)
+        if bop.media_type == "video":
+            inputs.extend(["-stream_loop", "-1", "-t", f"{span_t:.3f}", "-i", str(bpath)])
+        else:
+            inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", str(bpath)])
+        si = next_idx
+        next_idx += 1
+        if bop.mode == "cutaway":
+            v_expr = f"[{si}:v]scale={target_w}:{target_h}:force_original_aspect_ratio=increase,crop={target_w}:{target_h},setsar=1"
+            if bop.media_type == "video":
+                v_expr += f",setpts=PTS-STARTPTS+{start_t:.3f}/TB"
+            filter_parts.append(f"{v_expr}[broll_s_{bi}]")
+            filter_parts.append(f"{cur_v}[broll_s_{bi}]overlay=0:0:enable='between(t,{start_t:.2f},{end_t:.2f})'[v_br_{bi}]")
+        else:
+            box_w = max(140, int(target_w * bop.scale_ratio) // 2 * 2)
+            box_h = max(100, int(box_w * 0.75) // 2 * 2)
+            margin = max(20, int(min(target_w, target_h) * 0.04))
+            pos_expr = {
+                "top_left": f"{margin}:{margin}",
+                "top_right": f"W-w-{margin}:{margin}",
+                "bottom_left": f"{margin}:H-h-{margin}",
+                "bottom_right": f"W-w-{margin}:H-h-{margin}",
+                "center": "(W-w)/2:(H-h)/2",
+            }.get(bop.position, f"W-w-{margin}:{margin}")
+            v_expr = f"[{si}:v]scale={box_w}:{box_h}:force_original_aspect_ratio=increase,crop={box_w}:{box_h},setsar=1"
+            if bop.media_type == "video":
+                v_expr += f",setpts=PTS-STARTPTS+{start_t:.3f}/TB"
+            filter_parts.append(f"{v_expr}[broll_s_{bi}]")
+            filter_parts.append(f"{cur_v}[broll_s_{bi}]overlay={pos_expr}:enable='between(t,{start_t:.2f},{end_t:.2f})'[v_br_{bi}]")
+        cur_v = f"[v_br_{bi}]"
+
+    # Optional Meme / Comedy Effects (Reaction Stickers, Zoom Punches, Camera Shake, Dramatic B&W)
+    for mi, mop in enumerate(meme_ops[:4]):
+        st = max(0.0, min(mop.at_seconds, max(0.1, total_dur - 0.3)))
+        en = max(st + 0.3, min(st + mop.duration_seconds, total_dur))
+        if mop.effect_type == "reaction_sticker":
+            sticker_png = render_reaction_sticker_png(work_dir / f"meme_sticker_{mi}.png", mop.caption or "WHAT?!")
+            inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", sticker_png.name])
+            si = next_idx
+            next_idx += 1
+            stk_w = max(160, int(target_w * 0.52) // 2 * 2)
+            filter_parts.append(f"[{si}:v]scale={stk_w}:-1,format=rgba[stk_{mi}]")
+            filter_parts.append(
+                f"{cur_v}[stk_{mi}]overlay=(W-w)/2:H*0.14:enable='between(t,{st:.2f},{en:.2f})'[v_meme_{mi}]"
+            )
+            cur_v = f"[v_meme_{mi}]"
+        elif mop.effect_type == "zoom_punch":
+            filter_parts.append(f"{cur_v}split=2[vm_{mi}][vz_{mi}]")
+            filter_parts.append(
+                f"[vz_{mi}]crop=iw*0.80:ih*0.80:(iw-ow)/2:(ih-oh)/2,scale={target_w}:{target_h}:flags=lanczos[vzp_{mi}]"
+            )
+            filter_parts.append(f"[vm_{mi}][vzp_{mi}]overlay=0:0:enable='between(t,{st:.2f},{en:.2f})'[v_meme_{mi}]")
+            cur_v = f"[v_meme_{mi}]"
+        elif mop.effect_type == "camera_shake":
+            filter_parts.append(f"{cur_v}split=2[vm_{mi}][vs_{mi}]")
+            filter_parts.append(
+                f"[vs_{mi}]crop=iw*0.92:ih*0.92:'(iw-ow)/2+10*sin(t*36)':'(ih-oh)/2+10*cos(t*44)',scale={target_w}:{target_h}[vsh_{mi}]"
+            )
+            filter_parts.append(f"[vm_{mi}][vsh_{mi}]overlay=0:0:enable='between(t,{st:.2f},{en:.2f})'[v_meme_{mi}]")
+            cur_v = f"[v_meme_{mi}]"
+        elif mop.effect_type == "dramatic_bw":
+            filter_parts.append(f"{cur_v}split=2[vm_{mi}][vb_{mi}]")
+            filter_parts.append(f"[vb_{mi}]hue=s=0,eq=contrast=1.24[vbw_{mi}]")
+            filter_parts.append(f"[vm_{mi}][vbw_{mi}]overlay=0:0:enable='between(t,{st:.2f},{en:.2f})'[v_meme_{mi}]")
+            cur_v = f"[v_meme_{mi}]"
+
     # Optional Logo / User-requested Brand Watermark
     if logo_ops and logo_file_path and logo_file_path.is_file():
         lop = logo_ops[0]
@@ -604,6 +691,31 @@ def execute_editing_plan(
         else:
             filter_parts.append(f"{cur_a}[bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a_mix]")
         cur_a = "[a_mix]"
+
+    # Optional Sound Effects & Environmental Ambience (rain, comedy SFX, whoosh, etc.)
+    for sfi, sop in enumerate(sfx_ops[:5]):
+        spath = Path(sop.source_path) if sop.source_path else ((sfx_paths or {}).get(sop.query) if sfx_paths else None)
+        if not spath or not spath.is_file():
+            continue
+        if sop.loop:
+            inputs.extend(["-stream_loop", "-1", "-i", str(spath)])
+        else:
+            inputs.extend(["-i", str(spath)])
+        si = next_idx
+        next_idx += 1
+        delay_ms = max(0, int(round(sop.start_seconds * 1000)))
+        clip_dur = min(total_dur - sop.start_seconds, sop.duration_seconds) if sop.loop else sop.duration_seconds
+        clip_dur = max(0.25, clip_dur)
+        chain = (
+            f"[{si}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{clip_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"afade=t=in:st=0:d=0.08,volume={sop.volume:.3f}"
+        )
+        if delay_ms > 0:
+            chain += f",adelay={delay_ms}|{delay_ms}"
+        chain += f"[sfx_{sfi}]"
+        filter_parts.append(chain)
+        filter_parts.append(f"{cur_a}[sfx_{sfi}]amix=inputs=2:duration=first:dropout_transition=1:normalize=0,alimiter=limit=0.92[a_sfx_{sfi}]")
+        cur_a = f"[a_sfx_{sfi}]"
 
     # Final container & codec encode
     v_map = cur_v if cur_v != "[0:v]" else "0:v:0"

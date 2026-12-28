@@ -21,6 +21,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import com.avstudio.app.AppUiState
+import com.avstudio.app.MediaLicencesCard
 import com.avstudio.core.ui.VioletAccent
 import com.avstudio.core.ui.VioletPrimary
 
@@ -110,7 +111,9 @@ fun PreviewScreen(
                 shape = RoundedCornerShape(18.dp),
                 color = MaterialTheme.colorScheme.surfaceVariant
             ) {
-                if (fullscreen) { Spacer(Modifier.fillMaxSize()) } else if (!playbackUrl.isNullOrBlank()) {
+                if (fullscreen) {
+                    Spacer(Modifier.fillMaxSize())
+                } else if (!playbackUrl.isNullOrBlank()) {
                     AndroidView(
                         factory = { ctx ->
                             PlayerView(ctx).apply {
@@ -126,6 +129,8 @@ fun PreviewScreen(
                     }
                 }
             }
+
+            MediaLicencesCard(licences = state.projectLicences)
 
             if (activeVersion != null) {
                 ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {

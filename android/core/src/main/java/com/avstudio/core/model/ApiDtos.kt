@@ -141,7 +141,29 @@ data class EditInstructionDto(
     @SerialName("aspect_ratio") val aspectRatio: String? = null,
     @SerialName("brand_profile_id") val brandProfileId: String? = null,
     @SerialName("reference_style_id") val referenceStyleId: String? = null,
-    @SerialName("multi_clip_count") val multiClipCount: Int? = null
+    @SerialName("multi_clip_count") val multiClipCount: Int? = null,
+    @SerialName("internet_search_enabled") val internetSearchEnabled: Boolean = true,
+    @SerialName("strict_cc0_only") val strictCc0Only: Boolean = true,
+    @SerialName("auto_select_media") val autoSelectMedia: Boolean = true,
+    @SerialName("preserve_original_voice") val preserveOriginalVoice: Boolean = true,
+    @SerialName("auto_sync_media") val autoSyncMedia: Boolean = true,
+    @SerialName("audio_preference") val audioPreference: String? = null
+)
+
+@Serializable
+data class MediaLicenceRecordDto(
+    val id: String,
+    @SerialName("asset_id") val assetId: String? = null,
+    @SerialName("asset_name") val assetName: String,
+    val creator: String,
+    @SerialName("original_url") val originalUrl: String,
+    @SerialName("download_source") val downloadSource: String,
+    @SerialName("licence_url") val licenceUrl: String,
+    @SerialName("licence_type") val licenceType: String,
+    @SerialName("verification_status") val verificationStatus: String,
+    @SerialName("verification_date") val verificationDate: String,
+    @SerialName("file_checksum") val fileChecksum: String? = null,
+    val notes: String = ""
 )
 
 @Serializable

@@ -1,8 +1,10 @@
 package com.avstudio.app
 
+import com.avstudio.core.model.EditInstructionDto
 import com.avstudio.core.model.ProjectDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class VariantAndModelUnitTest {
@@ -24,9 +26,20 @@ class VariantAndModelUnitTest {
     }
 
     @Test
-    fun `app ui state starts logged out and safe`() {
+    fun `app ui state and internet media options start safe with internet enabled`() {
         val state = AppUiState()
         assertFalse(state.isLoggedIn)
         assertFalse(state.isBusy)
+
+        val opts = InternetMediaOptions()
+        assertTrue(opts.autoSearchInternet)
+        assertTrue(opts.verifiedCopyrightFreeOnly)
+        assertTrue(opts.preserveOriginalVoice)
+
+        val instr = EditInstructionDto(instruction = "Add emotional music")
+        assertTrue(instr.internetSearchEnabled)
+        assertTrue(instr.strictCc0Only)
+        assertEquals("replace_with_music", audioPreferenceParam("song"))
+        assertEquals("add_background_music", audioPreferenceParam("add_background_music"))
     }
 }

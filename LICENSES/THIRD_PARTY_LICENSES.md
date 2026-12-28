@@ -50,3 +50,14 @@ Every dependency and optional AI model candidate used by AV Studio has been audi
 | Frame Interpolation | RIFE | MIT | MIT | Permissive |
 
 > **Compliance Rule**: No unlicensed stock music, copyrighted reference footage, or non-commercial (`CC-BY-NC`) pretrained weights are bundled in AV Studio releases.
+
+## 4. Internet Media Search Provider Policies
+
+| Provider | API & Tier Policy | Asset Licence Policy Enforced in AV Studio |
+|---|---|---|
+| Openverse (`api.openverse.org/v1`) | Keyless free tier (~20 req/min) + optional OAuth bearer | Filtered strictly to `cc0` & `pdm` in default mode |
+| Wikimedia Commons (`commons.wikimedia.org/w/api.php`) | Keyless Action API with identifying User-Agent | Inspects `extmetadata` `LicenseShortName`/`LicenseUrl`; accepts verified `CC0`/`Public domain` only |
+| Internet Archive (`archive.org/advancedsearch.php`) | Keyless Advanced Search + Metadata API | Queries restricted to `publicdomain` / `zero/1.0` `licenseurl` |
+| Freesound (`freesound.org/apiv2`) | Free API key (`AV_FREESOUND_API_KEY`), HQ preview download | Restricted strictly via `filter=license:"Creative Commons 0"` |
+| Pexels / Pixabay (Optional) | Free API keys (`AV_PEXELS_API_KEY`, `AV_PIXABAY_API_KEY`) | Disabled in strict CC0 mode; visuals only when opted in; never used for external music |
+

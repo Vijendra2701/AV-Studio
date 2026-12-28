@@ -75,6 +75,29 @@ class EditInstructionRequest(BaseModel):
     brand_profile_id: str | None = None
     reference_style_id: str | None = None
     multi_clip_count: int | None = Field(default=None, ge=1, le=10)
+    internet_search_enabled: bool = True
+    strict_cc0_only: bool = True
+    auto_select_media: bool = True
+    preserve_original_voice: bool = True
+    auto_sync_media: bool = True
+    audio_preference: str | None = None
+
+
+class MediaLicenceRecordResponse(BaseModel):
+    id: str
+    asset_id: str | None
+    asset_name: str
+    creator: str
+    original_url: str
+    download_source: str
+    licence_url: str
+    licence_type: str
+    verification_status: str
+    verification_date: datetime
+    file_checksum: str | None
+    usage_permissions: dict[str, Any] = Field(default_factory=dict)
+    project_id: str | None
+    notes: str = ""
 
 
 class ProcessingJobResponse(BaseModel):

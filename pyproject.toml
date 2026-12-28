@@ -48,6 +48,7 @@ packages = [
     "av_backend.api",
     "av_backend.authentication",
     "av_backend.database",
+    "av_backend.providers",
     "av_backend.schemas",
     "av_backend.security",
     "av_backend.services",

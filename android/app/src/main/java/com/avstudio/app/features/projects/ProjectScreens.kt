@@ -2,10 +2,15 @@ package com.avstudio.app.features.projects
 
 import androidx.compose.foundation.horizontalScroll
 import com.avstudio.app.AudioChoice
+import com.avstudio.app.InternetMediaOptions
+import com.avstudio.app.InternetMediaOptionsCard
 import com.avstudio.app.audioInstruction
+import com.avstudio.app.audioPreferenceParam
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.platform.LocalDensity
 import android.Manifest
@@ -42,7 +47,7 @@ fun NewProjectScreen(
     onStopVoiceRecord: () -> Unit,
     onPlayVoicePreview: () -> Unit,
     onUpdateVoiceDraft: (String) -> Unit,
-    onLaunchProject: (String, String, String, String?, List<PendingUploadItem>, String, String, Int?) -> Unit
+    onLaunchProject: (String, String, String, String?, List<PendingUploadItem>, String, String, Int?, InternetMediaOptions, String) -> Unit
 ) {
     val context = LocalContext.current
     var title by remember { mutableStateOf("") }
@@ -52,11 +57,14 @@ fun NewProjectScreen(
     var instruction by remember { mutableStateOf("") }
     var multiClipCount by remember { mutableStateOf(1) }
     var choice by rememberSaveable { mutableStateOf("") }
+    var internetOptions by remember { mutableStateOf(InternetMediaOptions()) }
+    val scrollState = rememberScrollState()
+    val commandFocus = remember { FocusRequester() }
     val bringCommand = remember { BringIntoViewRequester() }
     var focused by remember { mutableStateOf(false) }
     val keyboard = WindowInsets.ime.getBottom(LocalDensity.current)
-    LaunchedEffect(focused, keyboard) {
-        if (focused) {
+    LaunchedEffect(focused, keyboard, instruction) {
+        if (focused || keyboard > 0) {
             withFrameNanos { }
             bringCommand.bringIntoView()
         }
@@ -109,9 +117,9 @@ fun NewProjectScreen(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(padding).consumeWindowInsets(padding).imePadding()
+                .padding(padding).consumeWindowInsets(padding).navigationBarsPadding().imePadding()
                 .padding(16.dp)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(scrollState),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
             OutlinedTextField(
@@ -182,14 +190,19 @@ fun NewProjectScreen(
                 }
             }
 
-            val missingSong = choice == "song" && pickedItems.none { it.mediaType == "audio" }
-            Text("3. Audio", style = MaterialTheme.typography.titleMedium)
+            val missingSong = choice == "song" && pickedItems.none { it.mediaType == "audio" } && !internetOptions.autoSearchInternet
+            Text("3. Internet Media & Audio", style = MaterialTheme.typography.titleMedium)
+            InternetMediaOptionsCard(
+                options = internetOptions,
+                onChange = { internetOptions = it },
+                defaultExpanded = true
+            )
             AudioChoice(choice, { choice = it }) { replacing = true; audioPicker.launch(arrayOf("audio/*")) }
             Text(when {
-                missingSong -> "Attach an audio file to replace the soundtrack."
-                choice == "song" -> "The attached song replaces all original sound."
+                missingSong -> "Attach an audio file or enable Internet search."
+                choice == "song" -> if (pickedItems.any { it.mediaType == "audio" }) "Attached song replaces original sound." else "AI will discover verified CC0 music online."
                 choice == "" -> "Original voice stays unless your command changes it."
-                else -> "This selection overrides audio instructions and affects all source sound."
+                else -> "Selected audio preference guides the autonomous edit."
             }, style = MaterialTheme.typography.bodySmall)
             Text("4. Editing Instructions (English, Hindi, or Hinglish)", style = MaterialTheme.typography.titleMedium)
             OutlinedTextField(
@@ -199,8 +212,13 @@ fun NewProjectScreen(
                     onUpdateVoiceDraft(it)
                 },
                 label = { Text("Editing command") },
-                modifier = Modifier.fillMaxWidth().heightIn(min = 110.dp).bringIntoViewRequester(bringCommand).onFocusChanged { focused = it.isFocused },
-                maxLines = 5
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 120.dp, max = 220.dp)
+                    .focusRequester(commandFocus)
+                    .bringIntoViewRequester(bringCommand)
+                    .onFocusChanged { focused = it.isFocused },
+                maxLines = 7
             )
 
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -252,7 +270,9 @@ fun NewProjectScreen(
                         pickedItems.toList(),
                         audioInstruction(instruction.ifBlank { "Create a professional engaging video" }, choice),
                         if (state.recordedVoiceFile != null) "voice" else "text",
-                        if (multiClipCount > 1) multiClipCount else null
+                        if (multiClipCount > 1) multiClipCount else null,
+                        internetOptions,
+                        audioPreferenceParam(choice)
                     )
                 },
                 enabled = !state.isBusy && !missingSong && pickedItems.any { it.mediaType == "video" || it.mediaType == "image" },

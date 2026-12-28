@@ -8,7 +8,19 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from av_backend.schemas.editing_plan import EditingPlanSchema
+import numpy as np
+
+from av_backend.schemas.editing_plan import (
+    BackgroundMusicOperation,
+    BrollOverlayOperation,
+    ColorGradeOperation,
+    EditingPlanSchema,
+    GenerateSubtitlesOperation,
+    MemeEffectOperation,
+    SoundEffectOperation,
+    TextOverlayOperation,
+    VideoEnhancementOperation,
+)
 from av_video.analysis.inspector import probe_media
 
 BLACKDETECT_RE = re.compile(r"black_start:([\d.]+)\s+black_end:([\d.]+)\s+black_duration:([\d.]+)")
@@ -23,12 +35,65 @@ class QACheckResult:
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
+def _decode_audio_rms_and_centroid(media_path: Path, ffmpeg_bin: str) -> tuple[float, float]:
+    """Decode mono 16kHz float32 PCM via FFmpeg to verify actual audible content & spectral signature."""
+    proc = subprocess.run(
+        [ffmpeg_bin, "-loglevel", "error", "-i", str(media_path), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+        capture_output=True,
+        timeout=90,
+        shell=False,
+    )
+    if proc.returncode != 0 or len(proc.stdout) < 4096:
+        return 0.0, 0.0
+    samples = np.frombuffer(proc.stdout, dtype="<f4")
+    if samples.size < 1024:
+        return 0.0, 0.0
+    rms = float(np.sqrt(np.mean(samples * samples)))
+    seg = samples[: min(len(samples), 32000)]
+    spec = np.abs(np.fft.rfft(seg))
+    freqs = np.fft.rfftfreq(len(seg), 1.0 / 16000.0)
+    total_mag = float(np.sum(spec))
+    centroid = float(np.sum(freqs * spec) / total_mag) if total_mag > 1e-8 else 0.0
+    return rms, centroid
+
+
+def _extract_frame_rgb(media_path: Path, timestamp: float, ffmpeg_bin: str) -> np.ndarray | None:
+    proc = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-loglevel",
+            "error",
+            "-ss",
+            f"{max(0.0, timestamp):.2f}",
+            "-i",
+            str(media_path),
+            "-frames:v",
+            "1",
+            "-vf",
+            "scale=160:90,format=rgb24",
+            "-f",
+            "rawvideo",
+            "-",
+        ],
+        capture_output=True,
+        timeout=30,
+        shell=False,
+    )
+    if proc.returncode != 0 or len(proc.stdout) != 160 * 90 * 3:
+        return None
+    return np.frombuffer(proc.stdout, dtype=np.uint8).astype(np.float32)
+
+
 def inspect_rendered_video(
     output_path: Path,
     plan: EditingPlanSchema,
     ffmpeg_bin: str = "ffmpeg",
     ffprobe_bin: str = "ffprobe",
     expected_srt_path: Path | None = None,
+    source_video_path: Path | None = None,
+    music_file_path: Path | None = None,
+    sfx_paths: list[Path] | None = None,
+    broll_paths: list[Path] | None = None,
 ) -> QACheckResult:
     """
     Inspect rendered output for duration, resolution, aspect ratio, black frames,
@@ -164,6 +229,74 @@ def inspect_rendered_video(
         srt_text = expected_srt_path.read_text(encoding="utf-8", errors="ignore")
         if not srt_text.strip():
             issues.append({"code": "empty_subtitles", "severity": "minor", "message": "Generated subtitle track is empty."})
+
+    # 7. Requested-Operation & Content Modification Verification (Section 15 — never falsely succeed!)
+    music_ops = [op for op in plan.operations if isinstance(op, BackgroundMusicOperation)]
+    sfx_ops = [op for op in plan.operations if isinstance(op, SoundEffectOperation)]
+    broll_ops = [op for op in plan.operations if isinstance(op, BrollOverlayOperation)]
+    meme_ops = [op for op in plan.operations if isinstance(op, MemeEffectOperation)]
+
+    out_rms, out_centroid = (0.0, 0.0)
+    if probe.has_audio:
+        out_rms, out_centroid = _decode_audio_rms_and_centroid(output_path, ffmpeg_bin)
+        metrics["audio_rms"] = round(out_rms, 5)
+        metrics["audio_centroid_hz"] = round(out_centroid, 2)
+
+    if music_ops and plan.voice_policy.source_audio != "mute":
+        if not music_file_path or not music_file_path.is_file() or music_file_path.stat().st_size <= 0:
+            issues.append({
+                "code": "missing_requested_music",
+                "severity": "critical",
+                "message": "Requested music file could not be verified or downloaded.",
+            })
+        elif not probe.has_audio or out_rms < 0.0008:
+            issues.append({
+                "code": "inaudible_requested_music",
+                "severity": "critical",
+                "message": "Rendered video does not contain audible background music.",
+            })
+
+    if sfx_ops and plan.voice_policy.source_audio != "mute":
+        missing_sfx = [p for p in (sfx_paths or []) if not p.is_file() or p.stat().st_size <= 0]
+        if (sfx_ops and not sfx_paths) or missing_sfx:
+            issues.append({
+                "code": "missing_requested_sfx",
+                "severity": "critical",
+                "message": "Requested sound effect / environmental audio file missing.",
+            })
+        elif not probe.has_audio or out_rms < 0.0005:
+            issues.append({
+                "code": "inaudible_requested_sfx",
+                "severity": "critical",
+                "message": "Rendered video lacks audible requested sound effects.",
+            })
+
+    if plan.voice_policy.voice_modification_requested and plan.voice_policy.source_audio == "include" and source_video_path and source_video_path.is_file():
+        in_rms, in_centroid = _decode_audio_rms_and_centroid(source_video_path, ffmpeg_bin)
+        metrics["source_audio_centroid_hz"] = round(in_centroid, 2)
+        if abs(plan.voice_policy.pitch_semitones) > 0.5 and in_centroid > 20.0 and out_centroid > 20.0:
+            shift_ratio = abs(out_centroid - in_centroid) / max(1.0, in_centroid)
+            metrics["spectral_centroid_shift_ratio"] = round(shift_ratio, 4)
+            if shift_ratio < 0.025:
+                issues.append({
+                    "code": "voice_transform_not_applied",
+                    "severity": "critical",
+                    "message": "Requested voice pitch/style transformation produced no measurable spectral change.",
+                })
+
+    if (broll_ops or meme_ops) and not is_audio_only and source_video_path and source_video_path.is_file():
+        check_t = broll_ops[0].start_seconds + 0.25 if broll_ops else meme_ops[0].at_seconds + 0.25
+        in_frame = _extract_frame_rgb(source_video_path, check_t, ffmpeg_bin)
+        out_frame = _extract_frame_rgb(output_path, check_t, ffmpeg_bin)
+        if in_frame is not None and out_frame is not None:
+            mad = float(np.mean(np.abs(out_frame - in_frame)))
+            metrics["visual_edit_frame_mad"] = round(mad, 3)
+            if mad < 0.4 and broll_ops and broll_paths:
+                issues.append({
+                    "code": "broll_not_rendered",
+                    "severity": "major",
+                    "message": "Inserted visual overlay showed no detectable frame change.",
+                })
 
     passed = not any(i["severity"] in {"critical", "major"} for i in issues)
     return QACheckResult(passed=passed, issues=issues, metrics=metrics)

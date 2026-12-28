@@ -26,6 +26,18 @@ class VoicePreservationPolicy(BaseModel):
     echo_reduction: bool = False
     loudness_normalize: bool = True
     eq_preset: Literal["none", "broadcast_pro", "soft_warm", "energetic_bright", "custom"] = "none"
+    voice_style: Literal[
+        "none",
+        "deeper",
+        "higher",
+        "female_style",
+        "male_style",
+        "cartoon",
+        "robotic",
+        "narrator_pro",
+        "narrator_documentary",
+        "narrator_funny",
+    ] = "none"
     bass_db: float = Field(default=0.0, ge=-12.0, le=12.0)
     mid_db: float = Field(default=0.0, ge=-12.0, le=12.0)
     treble_db: float = Field(default=0.0, ge=-12.0, le=12.0)
@@ -174,13 +186,61 @@ class LogoOverlayOperation(BaseModel):
 
 class BackgroundMusicOperation(BaseModel):
     type: Literal["add_background_music"] = "add_background_music"
-    source: Literal["uploaded_audio", "authorized_library", "generated_music"] = "authorized_library"
+    source: Literal["uploaded_audio", "authorized_library", "generated_music", "internet_verified"] = "authorized_library"
     source_id: str | None = None
-    mood: Literal["cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing"] = "cinematic"
+    external_asset_id: str | None = None
+    licence_record_id: str | None = None
+    search_query: str | None = None
+    mood: Literal[
+        "cinematic",
+        "corporate",
+        "ambient",
+        "emotional",
+        "energetic",
+        "relaxing",
+        "romantic",
+        "sad",
+        "happy",
+        "motivational",
+        "comedy",
+    ] = "cinematic"
     volume: float = Field(default=0.18, ge=0.0, le=1.0)
     duck_under_speech: bool = True
     fade_in_seconds: float = Field(default=1.0, ge=0.0, le=5.0)
     fade_out_seconds: float = Field(default=1.5, ge=0.0, le=5.0)
+
+
+class SoundEffectOperation(BaseModel):
+    type: Literal["add_sound_effect"] = "add_sound_effect"
+    query: str = Field(min_length=1, max_length=120)
+    external_asset_id: str | None = None
+    source_path: str | None = None
+    start_seconds: float = Field(default=0.0, ge=0.0)
+    duration_seconds: float = Field(default=3.0, ge=0.2, le=180.0)
+    volume: float = Field(default=0.35, ge=0.02, le=1.0)
+    loop: bool = False
+
+
+class BrollOverlayOperation(BaseModel):
+    type: Literal["add_broll_overlay"] = "add_broll_overlay"
+    keyword: str = Field(min_length=1, max_length=120)
+    media_type: Literal["image", "video"] = "image"
+    external_asset_id: str | None = None
+    source_path: str | None = None
+    start_seconds: float = Field(default=0.4, ge=0.0)
+    end_seconds: float = Field(default=3.4, gt=0.1)
+    mode: Literal["pip", "cutaway"] = "pip"
+    position: Literal["top_left", "top_right", "bottom_left", "bottom_right", "center"] = "top_right"
+    scale_ratio: float = Field(default=0.40, ge=0.15, le=1.0)
+
+
+class MemeEffectOperation(BaseModel):
+    type: Literal["add_meme_effect"] = "add_meme_effect"
+    effect_type: Literal["reaction_sticker", "zoom_punch", "camera_shake", "dramatic_bw"] = "reaction_sticker"
+    caption: str = Field(default="", max_length=100)
+    sfx_query: str = Field(default="cartoon boing pop", max_length=100)
+    at_seconds: float = Field(default=1.0, ge=0.0)
+    duration_seconds: float = Field(default=1.4, ge=0.3, le=5.0)
 
 
 class PictureInPictureOperation(BaseModel):
@@ -223,6 +283,9 @@ PlanOperation = Annotated[
         TextOverlayOperation,
         LogoOverlayOperation,
         BackgroundMusicOperation,
+        SoundEffectOperation,
+        BrollOverlayOperation,
+        MemeEffectOperation,
         PictureInPictureOperation,
         SplitScreenOperation,
         VoiceOverInsertOperation,
@@ -254,6 +317,11 @@ class EditingPlanSchema(BaseModel):
     resolution: ResolutionSpec = Field(default_factory=lambda: ResolutionSpec(width=1080, height=1920, label="1080p"))
     preserve_original_media: bool = True
     preserve_original_voice: bool = True
+    internet_search_enabled: bool = True
+    strict_cc0_only: bool = True
+    auto_select_media: bool = True
+    auto_sync_media: bool = True
+    requested_operations_tags: list[str] = Field(default_factory=list)
     voice_policy: VoicePreservationPolicy = Field(default_factory=VoicePreservationPolicy)
     operations: list[PlanOperation] = Field(min_length=1, max_length=120)
     export: ExportSpec = Field(default_factory=ExportSpec)

@@ -393,3 +393,90 @@ class AuditEvent(Base):
     ip_address: Mapped[str | None] = mapped_column(String(64), nullable=True)
     details_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class InternetSearchRequest(Base):
+    __tablename__ = "internet_search_requests"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, index=True)
+    query_text: Mapped[str] = mapped_column(String(512), nullable=False)
+    media_category: Mapped[str] = mapped_column(String(32), nullable=False)  # music | sfx | visual | broll | meme | voice
+    providers_queried_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    strict_cc0_only: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    status: Mapped[str] = mapped_column(String(32), default="completed", nullable=False)
+    results_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    selected_asset_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class ExternalMediaAsset(Base):
+    __tablename__ = "external_media_assets"
+    __table_args__ = (
+        Index("ix_external_media_user_provider_ext", "user_id", "provider_name", "external_id"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    provider_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    external_id: Mapped[str] = mapped_column(String(256), nullable=False)
+    title: Mapped[str] = mapped_column(String(320), nullable=False)
+    media_type: Mapped[str] = mapped_column(String(32), nullable=False)  # music | sfx | image | video | meme | voice
+    mime_type: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    source_url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    download_url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    sha256_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    file_size_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
+    duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    width: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    height: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    download_status: Mapped[str] = mapped_column(String(32), default="pending", nullable=False)  # pending | downloading | verified | failed
+    retry_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    error_message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class MediaLicenceRecord(Base):
+    __tablename__ = "media_licence_records"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    external_asset_id: Mapped[str | None] = mapped_column(
+        ForeignKey("external_media_assets.id", ondelete="CASCADE"), nullable=True, index=True
+    )
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    project_id: Mapped[str | None] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=True, index=True)
+    asset_name: Mapped[str] = mapped_column(String(320), nullable=False)
+    creator: Mapped[str] = mapped_column(String(240), default="Unknown / Public Domain", nullable=False)
+    original_url: Mapped[str] = mapped_column(String(1024), nullable=False)
+    download_source: Mapped[str] = mapped_column(String(120), nullable=False)
+    licence_url: Mapped[str] = mapped_column(String(1024), default="", nullable=False)
+    licence_type: Mapped[str] = mapped_column(String(64), nullable=False)  # cc0 | pdm | public_domain | internal_procedural_cc0 | pexels | pixabay | rejected
+    verification_status: Mapped[str] = mapped_column(String(32), default="verified", nullable=False)  # verified | substituted | rejected
+    verification_date: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    file_checksum: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    usage_permissions_json: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    notes: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class ProjectAssetUsage(Base):
+    __tablename__ = "project_asset_usages"
+    __table_args__ = (
+        Index("ix_project_asset_usages_proj_role", "project_id", "role"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    external_asset_id: Mapped[str] = mapped_column(ForeignKey("external_media_assets.id", ondelete="CASCADE"), nullable=False, index=True)
+    licence_record_id: Mapped[str | None] = mapped_column(ForeignKey("media_licence_records.id", ondelete="SET NULL"), nullable=True)
+    role: Mapped[str] = mapped_column(String(32), nullable=False)  # bgm | sfx | broll | meme | overlay | voice
+    locked_for_project: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    version_id: Mapped[str | None] = mapped_column(ForeignKey("project_versions.id", ondelete="SET NULL"), nullable=True)
+    timestamp_start: Mapped[float | None] = mapped_column(Float, nullable=True)
+    timestamp_end: Mapped[float | None] = mapped_column(Float, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

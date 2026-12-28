@@ -14,7 +14,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from av_ai.agents.command_understanding import CommandUnderstandingAgent
 from av_ai.agents.creative_director import direct_creative_plan
 from av_ai.agents.editing_planner import build_editing_plan
+from av_ai.agents.internet_search_agent import InternetSearchAgent
 from av_ai.agents.memory_agent import get_active_user_preferences
+from av_ai.agents.music_selection_agent import decide_music_selection
+from av_ai.agents.quality_agent import QualityAssuranceAgent
 from av_ai.agents.self_correction import apply_qa_self_correction
 from av_ai.validation.plan_validator import validate_editing_plan
 from av_audio.analysis.audio_analyzer import analyze_audio_stream, transcribe_audio_if_available
@@ -25,6 +28,7 @@ from av_backend.database.models import (
     BrandProfile,
     EditingOperation,
     EditingPlan,
+    ExternalMediaAsset,
     ProcessingJob,
     Project,
     ProjectConversation,
@@ -33,11 +37,19 @@ from av_backend.database.models import (
     SourceMedia,
     new_uuid,
 )
-from av_backend.schemas.editing_plan import BackgroundMusicOperation, EditingPlanSchema, GenerateSubtitlesOperation
+from av_backend.schemas.editing_plan import (
+    BackgroundMusicOperation,
+    BrollOverlayOperation,
+    EditingPlanSchema,
+    GenerateSubtitlesOperation,
+    SoundEffectOperation,
+    TrimOperation,
+)
+from av_backend.services.asset_manager import get_locked_project_asset, lock_project_asset
+from av_backend.services.music_search import SpecificSongUnavailableError
 from av_backend.services.storage_service import StorageService
 from av_video.analysis.inspector import extract_thumbnail
 from av_video.analysis.video_analyzer import analyze_video_content
-from av_video.quality_checks.qa_inspector import inspect_rendered_video
 from av_video.rendering.renderer import execute_editing_plan
 from av_video.subtitles.subtitle_builder import SubtitleSegment, SubtitleWord
 
@@ -183,10 +195,17 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
             has_existing_plan=prior_plan_obj is not None and payload.get("force_fresh") is not True,
             explicit_platform=payload.get("target_platform") or project.target_platform,
             explicit_aspect_ratio=payload.get("aspect_ratio") or project.aspect_ratio,
+            internet_search_enabled=bool(payload.get("internet_search_enabled", True)),
+            strict_cc0_only=bool(payload.get("strict_cc0_only", True)),
+            auto_select_media=bool(payload.get("auto_select_media", True)),
+            preserve_original_voice_default=bool(payload.get("preserve_original_voice", True)),
+            auto_sync_media=bool(payload.get("auto_sync_media", True)),
+            audio_preference=payload.get("audio_preference"),
         )
 
         if intent.use_cloud_track or (intent.music_action == "add" and not intent.track_name
-                and not intent.fresh_instrumental and not any(m["media_type"] == "audio" for m in media_dicts)):
+                and not intent.fresh_instrumental and not intent.internet_search_enabled
+                and not any(m["media_type"] == "audio" for m in media_dicts)):
             from av_backend.services.cloud_music import find_track
             latest = await find_track(db, user_id)
             if latest:
@@ -223,8 +242,8 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
 
         learned_prefs = await get_active_user_preferences(db, user_id)
 
-        # 3. Creative Direction & Editing Plan Generation
-        await _update_job(db, job, "creating_plan", 38.0, "Designing autonomous editing plan")
+        # 3. Creative Direction & Autonomous Internet Media Discovery
+        await _update_job(db, job, "creating_plan", 32.0, "Designing autonomous editing plan")
         direction = direct_creative_plan(
             intent=intent,
             media_analyses=[m["analysis_json"] for m in media_dicts],
@@ -232,6 +251,57 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
             reference_style=ref_dict,
             learned_prefs=learned_prefs,
         )
+
+        search_agent = InternetSearchAgent()
+        resolved_external_music_path: Path | None = None
+        selected_music_note = ""
+
+        # Resolve internet/verified music BEFORE building plan if music is needed and no local upload/cloud track was chosen
+        needs_music = (
+            (intent.music_requested or intent.audio_choice == "song" or intent.specific_song_name)
+            and intent.music_action != "remove"
+            and not intent.track_name
+            and not intent.use_cloud_track
+            and not intent.fresh_instrumental
+        )
+        has_attached_audio = any(m["media_type"] == "audio" for m in media_dicts)
+        if needs_music and (not has_attached_audio or intent.specific_song_name or intent.music_search_query):
+            if not (prior_plan_obj is not None and intent.is_revision and intent.revision_scope in {"music_only", "intro_only", "color_restore", "export_only", "voice_only"} and not intent.specific_song_name):
+                await _update_job(db, job, "searching_internet", 36.0, "Searching verified public-domain & CC0 music")
+                m_dec = decide_music_selection(intent, [m["analysis_json"] for m in media_dicts], default_mood=direction.music_mood)
+                est_dur = intent.target_duration_seconds or max(owned_durations.values(), default=30.0) or 30.0
+                await _update_job(db, job, "checking_licences", 40.0, "Verifying copyright and usage licences")
+                try:
+                    selected_music = await search_agent.acquire_music(
+                        db,
+                        storage,
+                        user_id=user_id,
+                        project_id=project.id,
+                        work_dir=work_dir,
+                        mood=m_dec.mood,
+                        search_query=m_dec.search_query,
+                        specific_song_name=m_dec.specific_song_name,
+                        duration_seconds=est_dur,
+                        strict_cc0_only=intent.strict_cc0_only,
+                        allow_internet=intent.internet_search_enabled,
+                    )
+                except SpecificSongUnavailableError as unavailable_exc:
+                    raise ValueError(str(unavailable_exc)) from unavailable_exc
+
+                resolved_external_music_path = selected_music.file_path
+                selected_music_note = f" {selected_music.note}"
+                media_dicts.append(
+                    {
+                        "id": selected_music.external_asset_id or new_uuid(),
+                        "media_type": "internet_music",
+                        "original_filename": selected_music.title,
+                        "external_asset_id": selected_music.external_asset_id,
+                        "licence_record_id": selected_music.licence_record_id,
+                        "analysis_json": {},
+                    }
+                )
+                await _update_job(db, job, "downloading_assets", 44.0, f"Verified soundtrack: {selected_music.title}")
+
         plan, change_summary = build_editing_plan(
             project_id=project.id,
             intent=intent,
@@ -243,6 +313,100 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
         )
 
         ok, val_errors, plan = validate_editing_plan(plan, owned_durations)
+        if not ok:
+            raise ValueError("Editing plan validation failed: " + "; ".join(val_errors))
+
+        # 4. Acquire & Lock Sound Effects, Comedy SFX, B-Roll Visuals, and Soundtrack
+        await _update_job(db, job, "generating_assets", 48.0, "Acquiring verified audio effects & speech-matched visuals")
+        music_file_path: Path | None = resolved_external_music_path
+        sfx_paths: dict[str, Path] = {}
+        broll_paths: dict[str, Path] = {}
+
+        for op in plan.operations:
+            if isinstance(op, BackgroundMusicOperation):
+                if music_file_path and music_file_path.is_file():
+                    break
+                if op.external_asset_id:
+                    ext_row = await db.get(ExternalMediaAsset, op.external_asset_id)
+                    if ext_row and ext_row.user_id == user_id and ext_row.storage_key:
+                        cand = storage.resolve_key(ext_row.storage_key)
+                        if cand.is_file():
+                            music_file_path = cand
+                            break
+                if op.source in {"uploaded_audio", "generated_music"}:
+                    from av_backend.services.cloud_music import resolve_track
+                    music_file_path = await resolve_track(db, user_id, storage, source_paths, op)
+                else:
+                    locked = await get_locked_project_asset(db, storage, user_id=user_id, project_id=project.id, role="bgm")
+                    if locked:
+                        music_file_path = locked[1]
+                    else:
+                        est_dur = plan.target_duration_seconds or sum(
+                            (t.end_seconds - t.start_seconds) for t in plan.operations if isinstance(t, TrimOperation)
+                        ) or 30.0
+                        music_file_path = synthesize_authorized_bgm_wav(
+                            work_dir / "authorized_bgm.wav",
+                            mood=op.mood if op.mood in {"cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing"} else "cinematic",
+                            duration_seconds=max(10.0, est_dur + 2.0),
+                        )
+                break
+
+        for op in plan.operations:
+            if isinstance(op, SoundEffectOperation):
+                if op.source_path and Path(op.source_path).is_file():
+                    sfx_paths[op.query] = Path(op.source_path)
+                    continue
+                if op.external_asset_id:
+                    ext_row = await db.get(ExternalMediaAsset, op.external_asset_id)
+                    if ext_row and ext_row.user_id == user_id and ext_row.storage_key:
+                        cand = storage.resolve_key(ext_row.storage_key)
+                        if cand.is_file():
+                            op.source_path = str(cand)
+                            sfx_paths[op.query] = cand
+                            continue
+                sel_sfx = await search_agent.acquire_sound_effect(
+                    db,
+                    storage,
+                    user_id=user_id,
+                    project_id=project.id,
+                    work_dir=work_dir,
+                    query=op.query,
+                    duration_seconds=op.duration_seconds,
+                    strict_cc0_only=intent.strict_cc0_only,
+                    allow_internet=intent.internet_search_enabled,
+                )
+                op.external_asset_id = sel_sfx.external_asset_id
+                op.source_path = str(sel_sfx.file_path)
+                sfx_paths[op.query] = sel_sfx.file_path
+
+            elif isinstance(op, BrollOverlayOperation):
+                if op.source_path and Path(op.source_path).is_file():
+                    broll_paths[op.keyword] = Path(op.source_path)
+                    continue
+                if op.external_asset_id:
+                    ext_row = await db.get(ExternalMediaAsset, op.external_asset_id)
+                    if ext_row and ext_row.user_id == user_id and ext_row.storage_key:
+                        cand = storage.resolve_key(ext_row.storage_key)
+                        if cand.is_file():
+                            op.source_path = str(cand)
+                            broll_paths[op.keyword] = cand
+                            continue
+                sel_vis = await search_agent.acquire_visual(
+                    db,
+                    storage,
+                    user_id=user_id,
+                    project_id=project.id,
+                    work_dir=work_dir,
+                    keyword=op.keyword,
+                    prefer_video=(op.media_type == "video"),
+                    strict_cc0_only=intent.strict_cc0_only,
+                    allow_internet=intent.internet_search_enabled,
+                )
+                op.external_asset_id = sel_vis.external_asset_id
+                op.media_type = sel_vis.media_type  # type: ignore[assignment]
+                op.source_path = str(sel_vis.file_path)
+                broll_paths[op.keyword] = sel_vis.file_path
+
         plan_row = EditingPlan(
             project_id=project.id,
             user_id=user_id,
@@ -250,8 +414,8 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
             instruction_text=instruction_text,
             parsed_intent_json=intent.to_dict(),
             plan_json=plan.model_dump(),
-            validation_status="valid" if ok else "invalid",
-            validation_errors_json=val_errors,
+            validation_status="valid",
+            validation_errors_json=[],
         )
         db.add(plan_row)
         await db.flush()
@@ -261,33 +425,13 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
                     plan_id=plan_row.id,
                     step_index=step_idx,
                     operation_type=op.type,
-                    source_media_id=getattr(op, "source_id", None),
+                    source_media_id=getattr(op, "source_id", None) or getattr(op, "external_asset_id", None),
                     parameters_json=op.model_dump(),
                     status="pending",
                 )
             )
         await db.commit()
-        if not ok:
-            raise ValueError("Editing plan validation failed: " + "; ".join(val_errors))
-
-        # 4. Generate required assets (authorized procedural BGM if requested without uploaded audio)
-        await _update_job(db, job, "generating_assets", 46.0, "Preparing audio beds and graphics")
-        music_file_path: Path | None = None
-        for op in plan.operations:
-            if isinstance(op, BackgroundMusicOperation):
-                if op.source in {"uploaded_audio", "generated_music"}:
-                    from av_backend.services.cloud_music import resolve_track
-                    music_file_path = await resolve_track(db, user_id, storage, source_paths, op)
-                else:
-                    est_dur = plan.target_duration_seconds or sum(
-                        (t.end_seconds - t.start_seconds) for t in plan.operations if t.type == "trim"
-                    ) or 30.0
-                    music_file_path = synthesize_authorized_bgm_wav(
-                        work_dir / "authorized_bgm.wav",
-                        mood=op.mood,
-                        duration_seconds=max(10.0, est_dur + 2.0),
-                    )
-                break
+        change_summary = (change_summary + selected_music_note).strip()
 
         logo_file_path: Path | None = None
         if brand_dict and brand_dict.get("logo_storage_key"):
@@ -310,6 +454,9 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
         current_plan = plan
         max_attempts = 3
 
+        primary_source_video = next((p for p, mt, _ in source_paths.values() if mt == "video"), None)
+        qa_agent = QualityAssuranceAgent()
+
         for attempt in range(1, max_attempts + 1):
             stage_label = "editing_video" if attempt == 1 else "self_correcting"
             await _update_job(
@@ -329,18 +476,24 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
                 subtitle_segments=transcript_segments if sub_ops else None,
                 music_file_path=music_file_path,
                 logo_file_path=logo_file_path,
+                sfx_paths=sfx_paths,
+                broll_paths=broll_paths,
                 audio_filter_chain=audio_filter,
                 ffmpeg_bin=settings.ffmpeg_path,
                 ffprobe_bin=settings.ffprobe_path,
             )
 
             await _update_job(db, job, "checking_quality", 86.0, "Running automated quality assurance checks")
-            qa_result = inspect_rendered_video(
+            qa_result = qa_agent.inspect(
                 output_path=output_path,
                 plan=current_plan,
                 ffmpeg_bin=settings.ffmpeg_path,
                 ffprobe_bin=settings.ffprobe_path,
                 expected_srt_path=render_out.srt_path,
+                source_video_path=primary_source_video,
+                music_file_path=music_file_path,
+                sfx_paths=list(sfx_paths.values()),
+                broll_paths=list(broll_paths.values()),
             )
             if qa_result.passed:
                 break
@@ -353,6 +506,17 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
                 change_summary += " Auto-corrected: " + "; ".join(actions)
 
         assert render_out is not None and qa_result is not None
+        fatal_codes = {
+            "missing_requested_music",
+            "inaudible_requested_music",
+            "missing_requested_sfx",
+            "inaudible_requested_sfx",
+            "voice_transform_not_applied",
+            "broll_not_rendered",
+        }
+        fatal_issues = [i for i in qa_result.issues if i.get("code") in fatal_codes]
+        if fatal_issues:
+            raise ValueError("Output validation failed: " + "; ".join(i["message"] for i in fatal_issues))
         storage.sync_output_to_remote(output_rel_key)
 
         # Persist thumbnail & subtitles alongside version

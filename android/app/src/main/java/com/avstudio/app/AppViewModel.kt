@@ -47,8 +47,13 @@ data class AppUiState(
     val activeProject: ProjectDto? = null,
     val projectMedia: List<SourceMediaDto> = emptyList(),
     val projectVersions: List<ProjectVersionDto> = emptyList(),
+    val projectLicences: List<MediaLicenceRecordDto> = emptyList(),
     val conversation: List<ConversationMessageDto> = emptyList(),
     val activeJob: ProcessingJobDto? = null,
+    val lastCommandText: String = "",
+    val lastInputMode: String = "text",
+    val lastInternetOptions: InternetMediaOptions = InternetMediaOptions(),
+    val lastAudioPreference: String = "follow_command",
     val uploadProgress: Float? = null,
     val uploadStatusText: String? = null,
     val brandKits: List<BrandProfileDto> = emptyList(),
@@ -298,6 +303,7 @@ class AppViewModel @Inject constructor(
                         activeProject = if (reset) null else old.activeProject,
                         activeJob = if (reset) null else old.activeJob,
                         projectVersions = if (reset) emptyList() else old.projectVersions,
+                        projectLicences = if (reset) emptyList() else old.projectLicences,
                         projectMedia = if (reset) emptyList() else old.projectMedia,
                         exports = if (reset) emptyList() else old.exports,
                         conversation = if (current) emptyList() else old.conversation,
@@ -321,6 +327,7 @@ class AppViewModel @Inject constructor(
                 val p = api.getProject(projectId)
                 val media = api.listProjectMedia(projectId)
                 val vers = api.listVersions(projectId)
+                val licences = runCatching { api.listProjectLicences(projectId) }.getOrDefault(emptyList())
                 val conv = api.getConversation(projectId)
                 val exps = api.listProjectExports(projectId)
                 val jobs = api.listJobs(projectId)
@@ -331,6 +338,7 @@ class AppViewModel @Inject constructor(
                         activeProject = p,
                         projectMedia = media,
                         projectVersions = vers,
+                        projectLicences = licences,
                         conversation = conv,
                         exports = exps,
                         activeJob = active
@@ -352,10 +360,23 @@ class AppViewModel @Inject constructor(
         instruction: String,
         inputMode: String = "text",
         multiClipCount: Int? = null,
+        internetOptions: InternetMediaOptions = InternetMediaOptions(),
+        audioPreference: String = "follow_command",
         onStarted: (String) -> Unit
     ) {
         viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, errorBanner = null, uploadProgress = 0f, uploadStatusText = "Creating project...") }
+            _state.update {
+                it.copy(
+                    isBusy = true,
+                    errorBanner = null,
+                    uploadProgress = 0f,
+                    uploadStatusText = "Creating project...",
+                    lastCommandText = instruction,
+                    lastInputMode = inputMode,
+                    lastInternetOptions = internetOptions,
+                    lastAudioPreference = audioPreference
+                )
+            }
             runCatching {
                 val project = api.createProject(
                     ProjectCreateDto(
@@ -393,7 +414,13 @@ class AppViewModel @Inject constructor(
                         targetPlatform = platform,
                         aspectRatio = aspectRatio,
                         brandProfileId = brandProfileId,
-                        multiClipCount = multiClipCount
+                        multiClipCount = multiClipCount,
+                        internetSearchEnabled = internetOptions.autoSearchInternet,
+                        strictCc0Only = internetOptions.verifiedCopyrightFreeOnly,
+                        autoSelectMedia = internetOptions.autoSelectMedia,
+                        preserveOriginalVoice = internetOptions.preserveOriginalVoice,
+                        autoSyncMedia = internetOptions.autoSyncMedia,
+                        audioPreference = audioPreference
                     )
                 )
                 val firstJob = jobs.first()
@@ -423,16 +450,43 @@ class AppViewModel @Inject constructor(
         }
     }
 
-    fun sendConversationalInstruction(instruction: String, inputMode: String = "text", song: Uri? = null) {
+    fun sendConversationalInstruction(
+        instruction: String,
+        inputMode: String = "text",
+        song: Uri? = null,
+        internetOptions: InternetMediaOptions = InternetMediaOptions(),
+        audioPreference: String = "follow_command"
+    ) {
         val projectId = _state.value.activeProject?.id ?: return
         viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            _state.update {
+                it.copy(
+                    isBusy = true,
+                    errorBanner = null,
+                    lastCommandText = instruction,
+                    lastInputMode = inputMode,
+                    lastInternetOptions = internetOptions,
+                    lastAudioPreference = audioPreference
+                )
+            }
             runCatching {
                 if (song != null) {
                     val track = uploadManager.uploadMediaResumable(projectId, song, "audio") { _ -> }
                     _state.update { it.copy(projectMedia = it.projectMedia + track) }
                 }
-                val jobs = api.startAutonomousEdit(projectId, EditInstructionDto(instruction = instruction, inputMode = inputMode))
+                val jobs = api.startAutonomousEdit(
+                    projectId,
+                    EditInstructionDto(
+                        instruction = instruction,
+                        inputMode = inputMode,
+                        internetSearchEnabled = internetOptions.autoSearchInternet,
+                        strictCc0Only = internetOptions.verifiedCopyrightFreeOnly,
+                        autoSelectMedia = internetOptions.autoSelectMedia,
+                        preserveOriginalVoice = internetOptions.preserveOriginalVoice,
+                        autoSyncMedia = internetOptions.autoSyncMedia,
+                        audioPreference = audioPreference
+                    )
+                )
                 val job = jobs.first()
                 JobMonitorWorker.enqueue(context, job.id, projectId)
                 _state.update { it.copy(isBusy = false, activeJob = job, voiceTranscriptDraft = "") }
@@ -441,6 +495,19 @@ class AppViewModel @Inject constructor(
                 _state.update { it.copy(isBusy = false, errorBanner = err.message) }
             }
         }
+    }
+
+    fun retryLastFailedInstruction() {
+        val st = _state.value
+        val fallbackCmd = st.lastCommandText.ifBlank {
+            st.conversation.lastOrNull { it.role == "user" }?.messageText ?: "Retry edit"
+        }
+        sendConversationalInstruction(
+            instruction = fallbackCmd,
+            inputMode = st.lastInputMode,
+            internetOptions = st.lastInternetOptions,
+            audioPreference = st.lastAudioPreference
+        )
     }
 
     private fun resumeOngoingJobsIfAny() {
@@ -473,6 +540,7 @@ class AppViewModel @Inject constructor(
                                     it.copy(
                                         activeProject = api.getProject(projectId),
                                         projectVersions = api.listVersions(projectId),
+                                        projectLicences = runCatching { api.listProjectLicences(projectId) }.getOrDefault(emptyList()),
                                         conversation = api.getConversation(projectId),
                                         exports = api.listProjectExports(projectId)
                                     )

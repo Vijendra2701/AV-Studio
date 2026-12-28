@@ -84,4 +84,12 @@ async def capabilities() -> dict:
             "tts": {"provider": settings.av_tts_provider, "configured": bool(settings.av_piper_model_path)},
             "voice_clone": {"provider": settings.av_voice_clone_provider, "configured": bool(settings.av_voice_clone_url)},
         },
+        "internet_search": {
+            "enabled": settings.av_internet_search_enabled,
+            "strict_cc0_default": settings.av_strict_cc0_default,
+            "providers": ["openverse", "wikimedia_commons", "internet_archive", "public_domain"]
+            + (["freesound_cc0"] if settings.av_freesound_api_key else [])
+            + (["pexels"] if settings.av_pexels_api_key else [])
+            + (["pixabay"] if settings.av_pixabay_api_key else []),
+        },
     }

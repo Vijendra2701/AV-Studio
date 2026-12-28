@@ -124,6 +124,17 @@ class Settings(BaseSettings):
     av_voice_clone_provider: str = Field(default="none")  # none | openvoice_worker
     av_voice_clone_url: str = Field(default="")
 
+    # Autonomous Internet Media Discovery & Verification
+    av_internet_search_enabled: bool = Field(default=True)
+    av_strict_cc0_default: bool = Field(default=True)
+    av_openverse_token: str = Field(default="")
+    av_freesound_api_key: str = Field(default="")
+    av_pexels_api_key: str = Field(default="")
+    av_pixabay_api_key: str = Field(default="")
+    av_max_external_download_mb: int = Field(default=35, ge=5, le=200)
+    av_max_external_duration_seconds: float = Field(default=300.0, ge=10.0, le=900.0)
+    av_search_rate_limit_per_minute: int = Field(default=30, ge=5, le=200)
+
     # SMTP
     av_smtp_host: str = Field(default="")
     av_smtp_port: int = Field(default=587)

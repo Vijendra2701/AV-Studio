@@ -48,6 +48,19 @@ class ParsedCommandIntent:
     use_cloud_track: bool = False
     fresh_instrumental: bool = False
     music_action: str | None = None
+    music_search_query: str | None = None
+    specific_song_name: str | None = None
+    sfx_requested: bool = False
+    sfx_queries: list[str] = field(default_factory=list)
+    meme_requested: bool = False
+    broll_requested: bool = False
+    broll_keywords: list[str] = field(default_factory=list)
+    internet_search_enabled: bool = True
+    strict_cc0_only: bool = True
+    auto_select_media: bool = True
+    auto_sync_media: bool = True
+    audio_preference: str = "follow_command"
+    voice_style: str = "none"
     preserve_original_voice: bool = True
     voice_modification_requested: bool = False
     restore_original_voice: bool = False
@@ -120,6 +133,12 @@ class CommandUnderstandingAgent:
         has_existing_plan: bool = False,
         explicit_platform: str | None = None,
         explicit_aspect_ratio: str | None = None,
+        internet_search_enabled: bool = True,
+        strict_cc0_only: bool = True,
+        auto_select_media: bool = True,
+        preserve_original_voice_default: bool = True,
+        auto_sync_media: bool = True,
+        audio_preference: str | None = None,
     ) -> ParsedCommandIntent:
         safe_text = sanitize_untrusted_text(instruction, max_length=3500)
         low = safe_text.lower()
@@ -132,6 +151,14 @@ class CommandUnderstandingAgent:
             revision_scope="full",
             target_platform=explicit_platform,
             aspect_ratio=explicit_aspect_ratio,
+            internet_search_enabled=internet_search_enabled and not any(
+                k in low for k in ("offline only", "do not search internet", "no internet")
+            ),
+            strict_cc0_only=strict_cc0_only,
+            auto_select_media=auto_select_media,
+            auto_sync_media=auto_sync_media,
+            preserve_original_voice=preserve_original_voice_default,
+            audio_preference=audio_preference or "follow_command",
         )
 
         # Platform & Aspect Ratio (with typo resilience)
@@ -306,32 +333,120 @@ class CommandUnderstandingAgent:
                 intent.cta_text = sanitize_untrusted_text(llm_data["cta_text"], 120)
 
         # An explicit UI selection wins over ambiguous or conflicting prose.
-        choice = re.search(r"audio choice:\s*(original|deeper|higher|mute|song)\s*(?:\(short clip highlight #\d+\))?\s*$", low)
+        choice = re.search(
+            r"audio choice:\s*(original|deeper|higher|mute|song|change_voice|replace_with_music|add_background_music|remove_original_audio|female_style|male_style|cartoon|robotic|narrator_pro|narrator_documentary|narrator_funny)\s*(?:\(short clip highlight #\d+\))?\s*$",
+            low,
+        )
         words = re.sub(r"\s+", " ", low.replace("’", "'").replace("vocie", "voice").replace("chanage", "change"))
+        pref_map = {
+            "keep_original": "original",
+            "change_voice": "deeper",
+            "replace_with_music": "song",
+            "remove_original_audio": "mute",
+        }
+        if audio_preference and audio_preference in pref_map and not choice:
+            intent.audio_choice = pref_map[audio_preference]
+        elif audio_preference == "add_background_music" and not choice:
+            intent.music_requested = True
+            intent.music_action = "add"
+
+        voice_preset_hit = None
+        for preset_tok, preset_id in (
+            ("female", "female_style"),
+            ("girl voice", "female_style"),
+            ("male voice", "male_style"),
+            ("man voice", "male_style"),
+            ("cartoon", "cartoon"),
+            ("robotic", "robotic"),
+            ("robot voice", "robotic"),
+            ("documentary narrator", "narrator_documentary"),
+            ("funny narrator", "narrator_funny"),
+            ("professional narrator", "narrator_pro"),
+        ):
+            if preset_tok in words and any(w in words for w in ("voice", "narrator", "awaz", "awaaz", "style")):
+                voice_preset_hit = preset_id
+                break
+
+        has_add_music_with_removal = bool(
+            re.search(r"(?:remove|hata|mute).{0,35}(?:voice|audio|sound|awaz|awaaz)", words)
+            and re.search(r"(?:add|play|use|put|lagao|laga do|replace).{0,35}(?:music|song|bgm|track|gana|gaana)", words)
+        )
+
         if choice:
-            intent.audio_choice = choice[1]
+            raw_choice = choice[1]
+            if raw_choice in {"female_style", "male_style", "cartoon", "robotic", "narrator_pro", "narrator_documentary", "narrator_funny"}:
+                intent.voice_style = raw_choice
+                intent.audio_choice = "deeper"
+            elif raw_choice == "add_background_music":
+                intent.music_requested = True
+                intent.music_action = "add"
+            else:
+                intent.audio_choice = {
+                    "change_voice": "deeper",
+                    "replace_with_music": "song",
+                    "remove_original_audio": "mute",
+                }.get(raw_choice, raw_choice)
         elif re.search(r"(?:do not|don't|dont|never) (?:change|alter|replace|mute|remove|lower|raise).{0,26}(?:voice|audio|sound|song|music)|(?:keep|preserve|restore|retain).{0,20}(?:voice|original audio|original sound)|voice same|voice mat bad|voice change mat|awaz change mat|awaz mat bad|आवाज़ मत बदल", words) or intent.restore_original_voice:
             intent.audio_choice = "original"
-        elif re.search(r"\breplace\b(?! (?:the )?(?:background )?(?:song|music|track)).{0,65}\b(song|music|track|audio file|mp3)\b|(?:voice|audio|sound).{0,35}(?:instead|ki jagah|replace).{0,20}(?:song|music|gana|gaana)|(?:song|music) instead of .{0,15}(?:voice|audio)|(?:remove|mute).{0,25}(?:voice|audio).{0,30}(?:song|music)|(?:आवाज|आवाज़).{0,18}गाना", words):
+        elif has_add_music_with_removal or re.search(r"\breplace\b(?! (?:the )?(?:background )?(?:song|music|track)).{0,65}\b(song|music|track|audio file|mp3)\b|(?:voice|audio|sound).{0,35}(?:instead|ki jagah|replace).{0,20}(?:song|music|gana|gaana)|(?:song|music) instead of .{0,15}(?:voice|audio)|(?:remove|mute).{0,25}(?:voice|audio).{0,30}(?:song|music)|(?:आवाज|आवाज़).{0,18}गाना", words):
             intent.audio_choice = "song"
         elif re.search(r"\b(?:mute|silence|remove) (?:the |my |original |video )*(?:voice|audio|sound|video)\b|^mute$|(?:voice|awaz|awaaz|audio) (?:hata|mute|band)|आवा[जज़]+़? हट", words):
             intent.audio_choice = "mute"
+        elif voice_preset_hit:
+            intent.voice_style = voice_preset_hit
+            intent.audio_choice = "higher" if voice_preset_hit in {"female_style", "cartoon", "narrator_funny"} else "deeper"
         elif re.search(r"(?:higher|raise|higher pitched|high pitch|lighter).{0,20}voice|voice.{0,16}(?:higher|high pitch)|(?:awaaz|awaz) patli|आवाज़ पतली", words) or intent.pitch_semitones > 0:
             intent.audio_choice = "higher"
+            intent.voice_style = "higher"
         elif re.search(r"\b(?:change|lower|deepen|deep|deeper|modify|alter) (?:the |my |this |video.s |original |real |video |of |pitch )*voice\b|(?:voice|awaz|awaaz|aawaz) (?:ko |ka |thodi |thoda |sound |more |mujhe )*(?:badal|badl|change|deep|lower|bhari)|आवा[जज़]+़?.{0,12}बदल", words) or intent.pitch_semitones < 0:
             intent.audio_choice = "deeper"
+            intent.voice_style = "deeper"
+
         if intent.audio_choice:
             intent.restore_original_voice = intent.audio_choice == "original"
             intent.voice_modification_requested = not intent.restore_original_voice
             intent.preserve_original_voice = intent.restore_original_voice
-            intent.pitch_semitones = {"higher": 3.0, "deeper": -3.0}.get(intent.audio_choice, 0.0)
-        # Song names are matched against this project's uploads. Never fetch a
-        # command-supplied URL or use the text as a filesystem path.
+            if intent.voice_style == "female_style":
+                intent.pitch_semitones = 4.5
+            elif intent.voice_style == "male_style":
+                intent.pitch_semitones = -3.5
+            elif intent.voice_style == "cartoon":
+                intent.pitch_semitones = 6.0
+            elif intent.voice_style == "robotic":
+                intent.pitch_semitones = -1.5
+            else:
+                intent.pitch_semitones = {"higher": 3.0, "deeper": -3.0}.get(intent.audio_choice, 0.0)
+
+        # Song names are matched against project uploads OR checked cleanly against internet search.
+        # Streaming links are always rejected for copyright protection.
         music_words = re.sub(r"audio choice:.*$", "", words).strip()
         named = re.search(r'["“]([^"”]{1,180})["”]', music_words)
         file_name = re.search(r'(?<![\w.])([\w.-]+\.(?:mp3|wav|m4a|flac|ogg|aac))\b', music_words)
         cloud = re.search(r"\b(?:latest|last|cloud|generated|library) (?:cloud |generated )?(?:track|music|song|instrumental)\b", music_words)
         mentions_music = re.search(r"\b(?:song|music|bgm|track|instrumental|gaana|gana)\b|गाना|म्यूजिक|संगीत", music_words)
+
+        all_moods = (
+            "romantic", "emotional", "sad", "happy", "motivational", "cinematic",
+            "comedy", "suspense", "horror", "wedding", "travel", "luxury",
+            "corporate", "devotional", "peaceful", "meditation", "gaming",
+            "action", "festival", "documentary", "vlog", "ambient", "energetic", "relaxing",
+        )
+        for mood in all_moods:
+            if re.search(rf"\b{mood}\b", music_words):
+                intent.music_mood = mood if mood in {"cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing", "romantic", "sad", "happy", "motivational", "comedy"} else "cinematic"
+                intent.music_search_query = f"{mood} instrumental"
+                break
+
+        # Detect specific named/non-existent/commercial song query vs generic mood request
+        nonexistent_hit = re.search(
+            r"(?:song|track|music)\s+(?:that\s+)?(?:does\s+not|doesn't)\s+exist|non[-\s]?existent\s+(?:song|track|music)",
+            music_words,
+        )
+        specific_named_hit = re.search(
+            r"(?:find|search|add|play)\s+(?:the\s+)?song\s+[\"']?([a-z0-9\s-]{3,80})[\"']?\s+by\s+[a-z0-9\s-]{2,60}",
+            music_words,
+        )
+
         if mentions_music or file_name or re.search(r"youtube\.com|youtu\.be|spotify\.com", music_words):
             if re.search(r"\b(?:mute|remove|stop|delete|no|without|(?:do not|don't|dont|never) (?:add|play|use)) (?:the |a |any |background |added )*(?:song|music|bgm|track)\b|(?:music|song|gana) hata|गाना हट|(?:music|song|gana) mat lagao", music_words):
                 intent.music_action = "remove"
@@ -341,25 +456,61 @@ class CommandUnderstandingAgent:
                 if re.search(r"https?://|youtube\.com|youtu\.be|spotify\.com", music_words):
                     raise ValueError("Attach a song you have permission to use. Streaming links are not audio files.")
                 if named and re.search(r'(?:song|music|track|bgm|use|add|play|with)\s*(?:named |called )?["“]', music_words):
-                    intent.track_name = named[1]
+                    if re.search(r'\.(?:mp3|wav|m4a|flac|ogg|aac)$', named[1], re.IGNORECASE):
+                        intent.track_name = named[1]
+                    elif re.search(r"\b(?:find|search|called|named)\b", music_words):
+                        intent.specific_song_name = named[1]
+                    else:
+                        intent.track_name = named[1]
                 elif file_name:
                     intent.track_name = file_name[1]
+                elif nonexistent_hit:
+                    intent.specific_song_name = safe_text[:120]
+                elif specific_named_hit:
+                    intent.specific_song_name = specific_named_hit.group(1).strip()
+
                 intent.use_cloud_track = bool(cloud and not intent.track_name)
                 intent.fresh_instrumental = bool(re.search(r"\b(?:generate|compose|create|new instrumental)\b", music_words) and not intent.track_name and not cloud)
-                for mood in ("ambient", "emotional", "energetic", "relaxing", "corporate", "cinematic"):
-                    if re.search(rf"\b{mood}\b", music_words):
-                        intent.music_mood = mood
-                        break
                 if not choice and intent.audio_choice != "original" and re.search(r"\breplace\b.{0,25}(?:voice|audio|sound)\b.{0,15}\bwith\b|\binstead of (?:the |my )?(?:voice|audio|sound)", music_words) and not re.search(r"replace (?:the )?(?:background )?(?:song|music|track)", music_words):
                     intent.audio_choice = "song"
                     intent.voice_modification_requested = True
                     intent.preserve_original_voice = False
                     intent.restore_original_voice = False
-                if intent.audio_choice == "song" or intent.track_name or cloud or intent.fresh_instrumental or re.search(
-                    r"\b(?:add|play|use|put|mix|include|insert|generate|compose|lagao|laga do|daalo|dalo)\b|गाना लग|संगीत डाल", music_words
+                if intent.audio_choice == "song" or intent.track_name or intent.specific_song_name or cloud or intent.fresh_instrumental or re.search(
+                    r"\b(?:add|play|use|put|mix|include|insert|generate|compose|find|search|dhundo|lagao|laga do|daalo|dalo)\b|गाना लग|संगीत डाल", music_words
                 ):
                     intent.music_action = "add"
                     intent.music_requested = True
                 elif intent.music_volume_delta in {"softer", "louder"} and has_existing_plan:
                     intent.revision_scope = "music_only"
+
+        # SFX & Environmental Sound Extraction
+        for sfx_pat, q_label in (
+            (r"\brain\b|\brainfall\b|\bbaarish\b", "rain sound effect"),
+            (r"\bthunder\b|\bstorm\b", "thunder sound effect"),
+            (r"\bwind\b|\bhawa\b", "wind ambient sound"),
+            (r"\bocean\b|\bsea waves\b", "ocean waves ambient"),
+            (r"\bapplause\b|\bclapping\b", "applause sound effect"),
+            (r"\breaction sound|\bfunny sound|\bsound effect|\bsfx\b", "cartoon pop boing"),
+        ):
+            if re.search(sfx_pat, words):
+                intent.sfx_requested = True
+                if q_label not in intent.sfx_queries:
+                    intent.sfx_queries.append(q_label)
+
+        # Meme & Comedy Extraction
+        if re.search(r"\b(meme|memes|funny|comedy|joke|laugh|lol|reaction clip|hilarious|mazak|hasna)\b", words):
+            intent.meme_requested = True
+            if "reaction sound" in words or not intent.sfx_queries:
+                intent.sfx_requested = True
+                if "cartoon pop boing" not in intent.sfx_queries:
+                    intent.sfx_queries.append("cartoon pop boing")
+
+        # Speech-Matched B-Roll & Visuals Extraction
+        if re.search(r"\b(b-?roll|relevant image|relevant visual|images? according|matching my speech|background footage|cinematic background footage|stock footage|internet resource)\b", words):
+            intent.broll_requested = True
+            for topic in ("mountain", "mountains", "technology", "business", "travel", "ocean", "nature", "city", "forest", "office", "fitness", "food", "sunset"):
+                if re.search(rf"\b{topic}\b", words) and topic not in intent.broll_keywords:
+                    intent.broll_keywords.append(topic)
+
         return intent

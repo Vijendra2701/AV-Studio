@@ -15,13 +15,13 @@ android {
         applicationId = "com.avstudio.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 4
-        versionName = "1.0.3"
+        versionCode = 5
+        versionName = "1.0.4"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val cloudUrl = (project.findProperty("AV_CLOUD_URL") as String?)
             ?: System.getenv("AV_CLOUD_URL")
-            ?: "https://vijendra2701-av-studio.hf.space/"
+            ?: "https://kumawatvijay901--av-studio-api.us-east.modal.run/"
         val normalizedCloudUrl = if (cloudUrl.endsWith("/")) cloudUrl else "$cloudUrl/"
         buildConfigField("String", "DEFAULT_API_BASE_URL", "\"$normalizedCloudUrl\"")
     }

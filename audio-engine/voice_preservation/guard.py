@@ -25,6 +25,7 @@ def enforce_voice_preservation(plan: EditingPlanSchema) -> EditingPlanSchema:
         policy.pitch_semitones = 0.0
         policy.tempo_factor = 1.0
         policy.eq_preset = "none"
+        policy.voice_style = "none"
         policy.bass_db = 0.0
         policy.mid_db = 0.0
         policy.treble_db = 0.0
@@ -37,6 +38,7 @@ def enforce_voice_preservation(plan: EditingPlanSchema) -> EditingPlanSchema:
         policy.preserve_original_voice = True
         policy.pitch_semitones = 0.0
         policy.tempo_factor = 1.0
+        policy.voice_style = "none"
         policy.authorized_voice_profile_id = None
 
     return plan

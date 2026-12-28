@@ -53,18 +53,45 @@ def build_voice_audio_filter_chain(policy: VoicePreservationPolicy, sample_rate:
     if policy.de_ess:
         filters.append("equalizer=f=6500:width_type=q:width=2.2:g=-4.0")
 
-    # 3. Explicit Pitch & Tempo modification (only when voice_modification_requested=True)
+    # 3. Explicit Pitch & Tempo & Synthetic Style modification (only when voice_modification_requested=True)
     if policy.voice_modification_requested:
-        pitch_ratio = 2.0 ** (policy.pitch_semitones / 12.0)
-        if abs(policy.pitch_semitones) > 0.05:
+        style = (policy.voice_style or "none").lower()
+        effective_semitones = policy.pitch_semitones
+        effective_tempo = policy.tempo_factor
+
+        # Style-specific tonal & resonance shaping when preset chosen
+        if style == "female_style":
+            if abs(effective_semitones) < 0.05:
+                effective_semitones = 4.5
+            filters.extend(["highpass=f=140", "equalizer=f=3600:width_type=q:width=1.2:g=3.0"])
+        elif style == "male_style":
+            if abs(effective_semitones) < 0.05:
+                effective_semitones = -3.5
+            filters.extend(["equalizer=f=140:width_type=q:width=1.1:g=4.0", "equalizer=f=4500:width_type=q:width=1.2:g=-2.0"])
+        elif style == "cartoon":
+            if abs(effective_semitones) < 0.05:
+                effective_semitones = 6.0
+            effective_tempo = max(effective_tempo, 1.05)
+            filters.append("equalizer=f=2400:width_type=q:width=1.2:g=4.0")
+        elif style == "robotic":
+            if abs(effective_semitones) < 0.05:
+                effective_semitones = -1.5
+            filters.extend([
+                "aphaser=in_gain=0.6:out_gain=0.75:delay=3.0:decay=0.45:speed=2.0:type=t",
+                "aecho=0.8:0.85:14:0.45",
+                "equalizer=f=1200:width_type=q:width=1.5:g=5.0",
+            ])
+
+        pitch_ratio = 2.0 ** (effective_semitones / 12.0)
+        if abs(effective_semitones) > 0.05:
             # Shift pitch using asetrate + aresample, then compensate tempo via atempo
             filters.append(f"aresample={sample_rate}")
             filters.append(f"asetrate={int(round(sample_rate * pitch_ratio))}")
             filters.append(f"aresample={sample_rate}")
-            comp_tempo = max(0.5, min(2.0, policy.tempo_factor / pitch_ratio))
+            comp_tempo = max(0.5, min(2.0, effective_tempo / pitch_ratio))
             filters.append(f"atempo={comp_tempo:.4f}")
-        elif abs(policy.tempo_factor - 1.0) > 0.02:
-            filters.append(f"atempo={max(0.5, min(2.0, policy.tempo_factor)):.4f}")
+        elif abs(effective_tempo - 1.0) > 0.02:
+            filters.append(f"atempo={max(0.5, min(2.0, effective_tempo)):.4f}")
 
     # 4. Loudness normalization & peak limiter (prevents clipping)
     if policy.loudness_normalize:

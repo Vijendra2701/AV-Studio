@@ -103,8 +103,8 @@ class MainActivity : ComponentActivity() {
                             onStopVoiceRecord = { vm.stopVoiceRecordingAndTranscribe() },
                             onPlayVoicePreview = { state.recordedVoiceFile?.let { vm.voiceRecorder.playPreview(it) } },
                             onUpdateVoiceDraft = { vm.setVoiceTranscriptDraft(it) },
-                            onLaunchProject = { title, plat, ar, bp, items, instr, mode, count ->
-                                vm.createAndStartAutonomousProject(title, plat, ar, bp, items, instr, mode, count) {
+                            onLaunchProject = { title, plat, ar, bp, items, instr, mode, count, inetOpts, audioPref ->
+                                vm.createAndStartAutonomousProject(title, plat, ar, bp, items, instr, mode, count, inetOpts, audioPref) {
                                     nav.navigate("chat") { popUpTo("new_project") { inclusive = true } }
                                 }
                             }
@@ -125,11 +125,14 @@ class MainActivity : ComponentActivity() {
                         AiChatScreen(
                             state = state,
                             onBack = { nav.popBackStack() },
-                            onSendInstruction = { text, mode, song -> vm.sendConversationalInstruction(text, mode, song) },
+                            onSendInstruction = { text, mode, song, inetOpts, audioPref ->
+                                vm.sendConversationalInstruction(text, mode, song, inetOpts, audioPref)
+                            },
                             onOpenPreview = { nav.navigate("preview") },
                             onOpenExport = { nav.navigate("export") },
                             onRestoreVersion = { vid -> vm.restoreVersion(vid) },
                             onCancelJob = { vm.cancelActiveJob() },
+                            onRetryJob = { vm.retryLastFailedInstruction() },
                             onStartVoiceRecord = { vm.startVoiceRecording() },
                             onStopVoiceRecord = { vm.stopVoiceRecordingAndTranscribe() },
                             onUpdateVoiceDraft = { vm.setVoiceTranscriptDraft(it) }
