@@ -63,6 +63,12 @@ interface ProjectCacheDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertUploadCheckpoint(item: UploadCheckpointEntity)
 
+    @Query("DELETE FROM active_jobs WHERE projectId = :id")
+    suspend fun deleteProjectJobs(id: String)
+
+    @Query("DELETE FROM upload_checkpoints WHERE projectId = :id")
+    suspend fun deleteUploadCheckpoints(id: String)
+
     @Query("DELETE FROM cached_projects")
     suspend fun clearProjects()
 

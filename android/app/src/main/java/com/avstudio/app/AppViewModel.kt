@@ -277,6 +277,43 @@ class AppViewModel @Inject constructor(
         }
     }
 
+    fun manageProjects(ids: List<String>, historyOnly: Boolean) {
+        if (ids.isEmpty() || _state.value.isBusy) return
+        _state.update { it.copy(isBusy = true, errorBanner = null, statusBanner = null) }
+        viewModelScope.launch {
+            try {
+                val action = if (historyOnly) "clear-chats" else "delete-projects"
+                check(api.manageProjects(action, ids)["deleted"] == true)
+                if (!historyOnly) ids.forEach { id ->
+                    cacheDao.deleteProject(id)
+                    cacheDao.deleteProjectJobs(id)
+                    cacheDao.deleteUploadCheckpoints(id)
+                }
+                _state.update { old ->
+                    val current = old.activeProject?.id in ids
+                    val reset = current && !historyOnly
+                    old.copy(
+                        isBusy = false,
+                        projects = if (historyOnly) old.projects else old.projects.filterNot { it.id in ids },
+                        activeProject = if (reset) null else old.activeProject,
+                        activeJob = if (reset) null else old.activeJob,
+                        projectVersions = if (reset) emptyList() else old.projectVersions,
+                        projectMedia = if (reset) emptyList() else old.projectMedia,
+                        exports = if (reset) emptyList() else old.exports,
+                        conversation = if (current) emptyList() else old.conversation,
+                        voiceTranscriptDraft = if (current) "" else old.voiceTranscriptDraft,
+                        statusBanner = if (historyOnly) "Chat history cleared" else "Deleted projects: ${ids.size}"
+                    )
+                }
+            } catch (e: Exception) {
+                val msg = if (e is retrofit2.HttpException && e.code() == 409)
+                    "Wait for uploads, edits and exports to finish." else "Could not confirm deletion. Refresh your projects and retry."
+                _state.update { it.copy(isBusy = false, errorBanner = msg) }
+                refreshDashboard()
+            }
+        }
+    }
+
     fun openProject(projectId: String) {
         viewModelScope.launch {
             _state.update { it.copy(isBusy = true) }

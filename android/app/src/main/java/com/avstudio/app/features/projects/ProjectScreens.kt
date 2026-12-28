@@ -271,10 +271,32 @@ fun NewProjectScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ProjectHistoryScreen(
+    onManage: (List<String>, Boolean) -> Unit,
     state: AppUiState,
     onBack: () -> Unit,
     onOpenProject: (String) -> Unit
 ) {
+    var pending by remember { mutableStateOf<List<com.avstudio.core.model.ProjectDto>>(emptyList()) }
+    var chatOnly by remember { mutableStateOf(false) }
+    var menu by remember { mutableStateOf(false) }
+    var projectMenu by remember { mutableStateOf<String?>(null) }
+    if (pending.isNotEmpty()) {
+        val label = if (pending.size == 1) "“${pending.first().title}”" else "all ${pending.size} projects"
+        AlertDialog(
+            onDismissRequest = { pending = emptyList() },
+            title = { Text(if (chatOnly) "Clear chat history?" else "Delete projects?") },
+            text = { Text(if (chatOnly)
+                "Clear chat messages for $label? Uploaded files, saved edits and version history will stay."
+                else "Permanently delete $label, including uploaded project files, edits, chat and cloud exports? Files on your phone and AI Studio assets will stay. This cannot be undone.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onManage(pending.map { it.id }, chatOnly)
+                    pending = emptyList()
+                }) { Text(if (chatOnly) "Clear chats" else "Delete permanently", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { pending = emptyList() }) { Text("Cancel") } }
+        )
+    }
     var filter by remember { mutableStateOf("all") }
     val filtered = remember(state.projects, filter) {
         if (filter == "all") state.projects else state.projects.filter { it.status == filter }
@@ -284,6 +306,19 @@ fun ProjectHistoryScreen(
         topBar = {
             TopAppBar(
                 title = { Text("Project History") },
+                actions = {
+                    IconButton(onClick = { menu = true }, enabled = !state.isBusy && state.projects.isNotEmpty()) {
+                        Icon(Icons.Default.MoreVert, "Manage all projects")
+                    }
+                    DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                        DropdownMenuItem(text = { Text("Clear all chats") }, onClick = {
+                            menu = false; chatOnly = true; pending = state.projects.toList()
+                        })
+                        DropdownMenuItem(text = { Text("Delete all projects", color = MaterialTheme.colorScheme.error) }, onClick = {
+                            menu = false; chatOnly = false; pending = state.projects.toList()
+                        })
+                    }
+                },
                 navigationIcon = { IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, "Back") } }
             )
         }
@@ -296,8 +331,29 @@ fun ProjectHistoryScreen(
             }
             Spacer(Modifier.height(12.dp))
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                items(filtered) { p ->
-                    ProjectRowCard(p) { onOpenProject(p.id) }
+                item {
+                    if (state.isBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    state.errorBanner?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                    state.statusBanner?.let { Text(it) }
+                    if (filtered.isEmpty() && !state.isBusy) Text("No projects here")
+                }
+                items(filtered, key = { it.id }) { p ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.weight(1f)) { ProjectRowCard(p) { if (!state.isBusy) onOpenProject(p.id) } }
+                        Box {
+                            IconButton(onClick = { projectMenu = p.id }, enabled = !state.isBusy) {
+                                Icon(Icons.Default.MoreVert, "Manage ${p.title}")
+                            }
+                            DropdownMenu(expanded = projectMenu == p.id, onDismissRequest = { projectMenu = null }) {
+                                DropdownMenuItem(text = { Text("Clear chat history") }, onClick = {
+                                    projectMenu = null; chatOnly = true; pending = listOf(p)
+                                })
+                                DropdownMenuItem(text = { Text("Delete project", color = MaterialTheme.colorScheme.error) }, onClick = {
+                                    projectMenu = null; chatOnly = false; pending = listOf(p)
+                                })
+                            }
+                        }
+                    }
                 }
             }
         }

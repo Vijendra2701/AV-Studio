@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import select
+from sqlalchemy import delete, select
+from typing import Literal
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from av_ai.agents.command_understanding import detect_command_language
@@ -12,6 +13,7 @@ from av_ai.agents.memory_agent import learn_from_approved_plan
 from av_backend.api.deps import check_general_rate_limit, stream_file_with_range
 from av_backend.authentication.service import bearer_scheme, get_current_user, record_audit, resolve_media_user_id
 from av_backend.database.models import (
+    SourceMedia, UploadSession, ExportFile,
     EditingPlan,
     Feedback,
     ProcessingJob,
@@ -141,19 +143,73 @@ async def get_project(
     return _to_project_response(proj)
 
 
+async def _remove_selected(db, user_id, ids, history_only):
+    # Act only on the exact IDs shown in the confirmation, never a wildcard.
+    ids = set(ids)
+    if not ids or len(ids) > 10000:
+        raise HTTPException(400, "Select projects first.")
+    owned = set((await db.scalars(select(Project.id).where(
+        Project.user_id == user_id, Project.id.in_(ids)).with_for_update())).all())
+    if owned != ids:
+        raise HTTPException(404, "Project list changed. Refresh and try again.")
+    active = await db.scalar(select(ProcessingJob.id).where(
+        ProcessingJob.project_id.in_(ids), ProcessingJob.status.in_(["running", "queued"])).limit(1))
+    if active:
+        raise HTTPException(409, "Wait for active edits and exports to finish.")
+    if history_only:
+        await db.execute(delete(ProjectConversation).where(
+            ProjectConversation.user_id == user_id, ProjectConversation.project_id.in_(ids)))
+        await record_audit(db, "conversation.clear", "project", user_id=user_id, details={"count": len(ids)})
+        await db.commit()
+        return {"deleted": True}
+
+    storage = StorageService()
+    keys = set()
+    for model, fields in (
+        (SourceMedia, ("storage_key", "thumbnail_storage_key", "proxy_storage_key")),
+        (ProjectVersion, ("output_storage_key", "preview_thumbnail_key", "subtitle_srt_key", "subtitle_vtt_key")),
+        (ExportFile, ("storage_key",)),
+    ):
+        rows = (await db.scalars(select(model).where(
+            model.project_id.in_(ids), model.user_id == user_id))).all()
+        for row in rows:
+            for field in fields:
+                key = getattr(row, field)
+                if key and key.startswith(f"users/{user_id}/"):
+                    keys.add(key)
+    uploads = (await db.scalars(select(UploadSession).where(
+        UploadSession.user_id == user_id, UploadSession.project_id.in_(ids)))).all()
+    for upload in uploads:
+        if upload.status == "active":
+            raise HTTPException(409, "An upload is still active.")
+    await record_audit(db, "project.delete", "project", user_id=user_id,
+                       resource_id=next(iter(ids)) if len(ids) == 1 else None,
+                       details={"count": len(ids)})
+    await db.execute(delete(Project).where(Project.user_id == user_id, Project.id.in_(ids)))
+    await db.commit()
+    # File keys are unique per asset. Only release files after database commit.
+    for key in keys:
+        storage.delete_key(key)
+    return {"deleted": True}
+
+
+@router.post("/manage/{action}")
+async def manage_projects(
+    action: Literal["clear-chats", "delete-projects"],
+    project_ids: list[str],
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    return await _remove_selected(db, user.id, project_ids, action == "clear-chats")
+
+
 @router.delete("/{project_id}")
 async def delete_project(
     project_id: str,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> dict:
-    proj = await db.scalar(select(Project).where(Project.id == project_id, Project.user_id == user.id))
-    if not proj:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
-    await record_audit(db, "project.delete", "project", user_id=user.id, resource_id=proj.id)
-    await db.delete(proj)
-    await db.commit()
-    return {"deleted": True}
+    return await _remove_selected(db, user.id, [project_id], False)
 
 
 @router.post("/{project_id}/edit", response_model=list[ProcessingJobResponse], status_code=status.HTTP_202_ACCEPTED)

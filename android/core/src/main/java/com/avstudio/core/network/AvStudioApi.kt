@@ -83,6 +83,9 @@ interface AvStudioApi {
     @GET("api/v1/projects/{projectId}")
     suspend fun getProject(@Path("projectId") projectId: String): ProjectDto
 
+    @POST("api/v1/projects/manage/{action}")
+    suspend fun manageProjects(@Path("action") action: String, @Body ids: List<String>): Map<String, Boolean>
+
     @DELETE("api/v1/projects/{projectId}")
     suspend fun deleteProject(@Path("projectId") projectId: String): Map<String, Boolean>
 

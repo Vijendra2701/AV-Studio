@@ -113,6 +113,7 @@ class MainActivity : ComponentActivity() {
                     composable("history") {
                         ProjectHistoryScreen(
                             state = state,
+                            onManage = vm::manageProjects,
                             onBack = { nav.popBackStack() },
                             onOpenProject = { pid ->
                                 vm.openProject(pid)
