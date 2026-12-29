@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import re
+from av_ai.agents.youtube_palette import palette
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
@@ -197,6 +199,9 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
                         if anc_plan_row:
                             ancestor_plan_obj = EditingPlanSchema.model_validate(anc_plan_row.plan_json)
 
+        reference = re.match(r"^AVREF:([A-Za-z0-9_-]{11})\s+", instruction_text)
+        if reference:
+            instruction_text = instruction_text[reference.end():]
         cmd_agent = CommandUnderstandingAgent()
         intent = await cmd_agent.parse(
             instruction=instruction_text,
@@ -213,6 +218,9 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
             generate_youtube_package=bool(payload.get("generate_youtube_package", False)),
         )
 
+        if reference and intent.color_preset in (None, "professional_corporate", "product_ad"):
+            await _update_job(db, job, "understanding_instructions", 28.0, "Sampling YouTube preview colours")
+            intent.color_preset = await palette(reference[1])
         if intent.use_cloud_track or (intent.music_action == "add" and not intent.track_name
                 and not intent.fresh_instrumental and not intent.internet_search_enabled
                 and not any(m["media_type"] == "audio" for m in media_dicts)):

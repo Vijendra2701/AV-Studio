@@ -40,54 +40,61 @@ def _load_font(size: int, bold: bool = True):
     return ImageFont.truetype(path, size) if path else ImageFont.load_default()
 
 
-def render_subscribe_phase_png(
-    op: MotionGraphicOperation,
-    frame_w: int,
-    frame_h: int,
-    out_path: Path,
-    phase: int = 1,
-) -> tuple[Path, str, str]:
-    """
-    Render vector-drawn animated Subscribe -> Subscribed + Ringing Bell + Pointer Click state frames.
-    Phase 1: Vibrant Subscribe button + mouse pointer approaching click target.
-    Phase 2: Subscribed checkmark pill + gold ringing bell + click burst ring.
-    """
-    base_dim = min(frame_w, frame_h)
-    sub_sz = max(18, int(base_dim * 0.028))
-    f_sub = _load_font(sub_sz, bold=True)
-    accent = _hex_rgba(op.accent_color, 255)
-    dark_bg = (14, 14, 22, 238)
-    margin = max(20, int(base_dim * 0.04))
-
-    w, h = min(frame_w - 40, max(360, int(frame_w * 0.56))), max(92, int(sub_sz * 3.1))
-    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle([(0, 0), (w - 1, h - 1)], radius=h // 2, fill=dark_bg, outline=accent, width=3)
-
-    btn_r = int(w * 0.44)
-    if phase == 1:
-        d.rounded_rectangle([(14, 14), (btn_r, h - 14)], radius=(h - 28) // 2, fill=(220, 38, 38, 255))
-        d.text((28, h // 2 - sub_sz // 2 - 2), "SUBSCRIBE", font=f_sub, fill=(255, 255, 255, 255))
-        # Vector pointer cursor bottom-right of button
-        cx, cy = btn_r - 12, h - 22
-        d.polygon([(cx, cy - 18), (cx, cy + 4), (cx + 7, cy - 1), (cx + 16, cy + 6), (cx + 20, cy + 1), (cx + 11, cy - 6), (cx + 19, cy - 9)], fill=(255, 255, 255, 255), outline=(0, 0, 0, 255))
-    else:
-        d.rounded_rectangle([(14, 14), (btn_r, h - 14)], radius=(h - 28) // 2, fill=(48, 48, 64, 255), outline=(74, 222, 128, 255), width=2)
-        d.text((26, h // 2 - sub_sz // 2 - 2), "SUBSCRIBED", font=f_sub, fill=(228, 228, 231, 255))
-        # Vector gold bell icon & ringing arcs
-        bx, by = btn_r - 28, h // 2
-        d.ellipse([(bx - 12, by - 12), (bx + 12, by + 10)], fill=(250, 204, 21, 255))
-        d.rectangle([(bx - 15, by + 6), (bx + 15, by + 11)], fill=(250, 204, 21, 255))
-        d.ellipse([(bx - 4, by + 10), (bx + 4, by + 16)], fill=(250, 204, 21, 255))
-        d.arc([(bx - 21, by - 18), (bx + 21, by + 16)], start=200, end=250, fill=(255, 255, 255, 230), width=3)
-        d.arc([(bx - 21, by - 18), (bx + 21, by + 16)], start=290, end=340, fill=(255, 255, 255, 230), width=3)
-
-    d.text((int(w * 0.48), h // 2 - sub_sz // 2 - 2), (op.title or "Join Channel")[:22], font=f_sub, fill=(228, 228, 231, 255))
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    img.save(out_path, format="PNG")
-    x_pos = f"W-w-{margin}" if op.position in {"bottom_right", "top_right"} else "(W-w)/2"
-    y_pos = f"H-h-{margin}" if op.position == "bottom_right" else f"H-h-{int(frame_h * 0.12)}"
-    return out_path, x_pos, y_pos
+def engagement_frames(op, width, height, folder, index, duration):
+    """Render a small transparent 24 fps sequence for just the active interval."""
+    sub = "subscribe" in op.items or not op.items
+    bell = op.graphic_kind == "bell_cta"
+    w = (360 if sub else 8) + (100 if bell else 0)
+    scale = min(1.8, width / (840 if width < height else 1250), height / 500)
+    size = (max(2, round(w*scale/2)*2), max(2, round(132*scale/2)*2))
+    count = max(2, math.ceil(duration*24))
+    font = _load_font(33)
+    def ease(x):
+        u = min(1, max(0,x))
+        return u*u*(3-2*u)
+    for k in range(count):
+        t = k/(count-1)
+        layer = Image.new("RGBA", (w,132))
+        d = ImageDraw.Draw(layer)
+        hit = t >= .4
+        if sub:
+            d.rounded_rectangle((9,27,349,117),44,fill="#100D2466")
+            d.rounded_rectangle((9,20,349,110),44,fill="#18162D" if hit else "#E4254C",
+                                outline="#B6FFE8" if hit else "#FF8897",width=3)
+            if hit:
+                d.line([(35,65),(46,76),(67,54)],"#63FFD3",7)
+            else:
+                d.polygon([(42,48),(42,82),(69,65)],"white")
+            d.text((205,64),"SUBSCRIBED" if hit else "SUBSCRIBE",font=font,anchor="mm",fill="white")
+        if bell:
+            ring = max(0,t-.46)
+            icon = Image.new("RGBA",(106,106))
+            pen = ImageDraw.Draw(icon)
+            gold = "#FFCA51" if ring else "white"
+            pen.ellipse((9,9,97,97),"#19172E",outline="#9188C2",width=2)
+            pen.ellipse((47,24,59,37),gold)
+            pen.rounded_rectangle((34,31,72,68),18,gold)
+            pen.polygon([(35,47),(71,47),(78,69),(28,69)],gold)
+            pen.ellipse((46,72,60,81),gold)
+            if ring:
+                for a in (-36,144):
+                    pen.arc((19,17,87,85),a,a+72,gold,4)
+            layer.alpha_composite(icon.rotate(32*math.sin(48*ring)*math.exp(-5*ring),
+                                   resample=Image.Resampling.BICUBIC),(w-107,12))
+        x = int((290 if sub else 50)+36*(1-ease((t-.14)/.26)))
+        y = int(79+68*(1-ease((t-.14)/.26)+ease((t-.45)/.18)))
+        if .4 <= t < .61:
+            r = int(9+49*ease((t-.4)/.21))
+            d.ellipse((x-r,y-r,x+r,y+r),outline=(255,242,173,int(255*(.61-t)/.21)),width=4)
+        d.polygon([(x,y),(x+4,y+40),(x+13,y+30),(x+23,y+46),(x+32,y+40),(x+22,y+25),(x+37,y+24)],
+                  fill="white",outline="#161327",width=3)
+        vis = ease(t/.17)*ease((1-t)/.15)
+        zoom = .81+.19*vis+.055*math.exp(-((t-.18)/.05)**2)-.075*math.exp(-((t-.4)/.035)**2)
+        frame = Image.new("RGBA",layer.size)
+        part = layer.resize((round(w*zoom),round(132*zoom)),Image.Resampling.LANCZOS)
+        frame.alpha_composite(part,((w-part.width)//2,round((132-part.height)/2+28*(1-vis))))
+        frame.putalpha(frame.getchannel("A").point(lambda a: a*vis))
+        frame.resize(size,Image.Resampling.LANCZOS).save(folder/f"cta{index}_{k:03}.png",compress_level=1)
 
 
 def render_motion_graphic_png(

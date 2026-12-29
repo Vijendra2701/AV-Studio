@@ -58,6 +58,25 @@ fun NewProjectScreen(
     var generateYoutubePkg by remember { mutableStateOf(false) }
     var showAllStylesDialog by remember { mutableStateOf(false) }
     var selectedBrandId by remember { mutableStateOf<String?>(null) }
+    var youtubeLink by rememberSaveable { mutableStateOf("") }
+    val youtubeId = remember(youtubeLink) {
+        runCatching {
+            val uri = android.net.Uri.parse(youtubeLink.trim())
+            val path = uri.pathSegments
+            require(uri.scheme == "https" && uri.userInfo == null && uri.port == -1)
+            when (uri.host?.lowercase()) {
+                "youtu.be" -> path.singleOrNull()
+                "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com" ->
+                    when {
+                        path == listOf("watch") -> uri.getQueryParameter("v")
+                        path.size == 2 && path.first() in listOf("shorts", "live", "embed") -> path.last()
+                        else -> null
+                    }
+                else -> null
+            }?.takeIf { it.matches(Regex("[a-zA-Z0-9_-]{11}")) }
+        }.getOrNull()
+    }
+    val invalidLink = youtubeLink.isNotBlank() && youtubeId == null
     var instruction by remember { mutableStateOf("") }
     var multiClipCount by remember { mutableStateOf(1) }
     var choice by rememberSaveable { mutableStateOf("") }
@@ -156,7 +175,23 @@ fun NewProjectScreen(
             ) {
                 Icon(Icons.Default.Style, null)
                 Spacer(Modifier.width(6.dp))
-                Text("Add Reference Video (Optional Style Clone)")
+                Text("Upload reference video")
+            }
+            OutlinedTextField(
+                value = youtubeLink,
+                onValueChange = { youtubeLink = it.trim() },
+                singleLine = true,
+                isError = invalidLink,
+                label = { Text("YouTube reference URL (optional)") },
+                placeholder = { Text("https://youtu.be/…") },
+                supportingText = {
+                    Text(if (invalidLink) "Paste an HTTPS YouTube video or Shorts link."
+                    else "Uses public preview colours only. Explicit colour commands take priority. Upload a clip for pacing.")
+                },
+                modifier = Modifier.fillMaxWidth()
+            )
+            if (youtubeId != null) {
+                TextButton(onClick = { youtubeLink = "" }) { Text("Remove YouTube reference") }
             }
 
             if (pickedItems.isNotEmpty()) {
@@ -338,7 +373,8 @@ fun NewProjectScreen(
                             aspectRatio,
                             selectedBrandId,
                             pickedItems.toList(),
-                            audioInstruction(instruction.ifBlank { "Create a professional engaging video" }, choice),
+                            (youtubeId?.let { "AVREF:$it " } ?: "") +
+                                audioInstruction(instruction.ifBlank { if (youtubeId == null) "Create a professional engaging video" else "Apply reference palette" }, choice),
                             if (state.recordedVoiceFile != null) "voice" else "text",
                             if (multiClipCount > 1) multiClipCount else null,
                             internetOptions,
@@ -348,7 +384,7 @@ fun NewProjectScreen(
                         )
                     }
                 },
-                enabled = !submitted && !state.isBusy && !missingSong && pickedItems.any { it.mediaType == "video" || it.mediaType == "image" },
+                enabled = !invalidLink && !submitted && !state.isBusy && !missingSong && pickedItems.any { it.mediaType == "video" || it.mediaType == "image" },
                 modifier = Modifier.fillMaxWidth().height(54.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = VioletPrimary)

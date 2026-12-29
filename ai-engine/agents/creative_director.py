@@ -132,6 +132,10 @@ def direct_creative_plan(
     target_shot_dur = float(ref.get("avg_shot_duration_seconds") or style_profile.target_shot_duration or 3.0)
     sub_style = intent.subtitle_style or brand.get("caption_style_json", {}).get("style") or prefs.get("preferred_subtitle_style") or style_profile.subtitle_style
 
+    # A platform selection alone is not a request to restyle footage.
+    if not (intent.color_preset or ref or intent.use_reference_style or
+            intent.editing_style not in (None, "", "auto_ai_director")):
+        color_preset = "none"
     return CreativeDirection(
         creative_style=style,
         editing_style=style_profile.style_id,
@@ -143,7 +147,7 @@ def direct_creative_plan(
         music_mood=music_mood,
         music_volume=music_volume,
         subtitle_style=sub_style,
-        use_subtitles=intent.subtitles_requested or style_profile.default_subtitles or bool(prefs.get("always_subtitles", False)),
+        use_subtitles=intent.subtitles_requested,
         smart_reframe=(has_faces or aspect_ratio in {"9:16", "4:5", "1:1"}) and aspect_ratio != "original",
         stabilize=intent.stabilize or has_shaky,
         low_light_boost=has_dark,

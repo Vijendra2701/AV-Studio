@@ -714,7 +714,7 @@ class CommandUnderstandingAgent:
             (r"\bwhoosh\b|\bswoosh\b", "whoosh transition"),
             (r"\bshutter\b|\bcamera click\b", "camera shutter"),
             (r"\btyping\b|\bkeyboard\b", "keyboard typing"),
-            (r"\bnotification\b|\bbell\b", "notification bell"),
+            (r"\b(?:notification|bell) (?:bell )?(?:sound|sfx|audio)\b", "notification bell"),
             (r"\bheartbeat\b", "heartbeat sound"),
             (r"\bbass impact\b|\bcinematic impact\b|\bdramatic hit\b", "bass impact"),
             (r"\brisers?\b|\bsuspense\b", "suspense riser"),
@@ -747,4 +747,29 @@ class CommandUnderstandingAgent:
                 if re.search(rf"\b{topic}\b", words) and topic not in intent.broll_keywords:
                     intent.broll_keywords.append(topic)
 
+        from av_ai.agents.youtube_director import requested
+        if requested(low, "subtitles?|captions?|कैप्शन") is False:
+            intent.subtitles_requested = False
+        if requested(low, "memes?|comedy|funny") is False:
+            intent.meme_requested = False
+            if intent.editing_style == "funny_meme":
+                intent.editing_style = "auto_ai_director"
+            intent.sfx_queries = [q for q in intent.sfx_queries if q != "cartoon pop boing"]
+            intent.sfx_requested = bool(intent.sfx_queries)
+        if requested(low, "b-?roll|stock footage") is False:
+            intent.broll_requested = False
+            intent.broll_keywords = []
+        if requested(low, "sfx|sound effects?") is False:
+            intent.sfx_requested = False
+            intent.sfx_queries = []
+        if requested(low, "zoom|retention") is False:
+            intent.retention_requested = False
+        if requested(low, "music|songs?|gaana") is False and not re.search(r"remove (the )?(original|existing|old) (music|song).*(add|replace)", low):
+            intent.music_requested = False
+            intent.music_action = "remove"
+            intent.music_volume_delta = "mute"
+        if requested(low, "intro") is not True:
+            intent.intro_hook_text = None
+        if requested(low, "colou?rs?|grading") is False or re.search(r"keep (?:the )?original colou?rs?", low):
+            intent.color_preset = "none"
         return intent

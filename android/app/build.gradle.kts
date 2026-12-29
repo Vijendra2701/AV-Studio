@@ -15,8 +15,8 @@ android {
         applicationId = "com.avstudio.app"
         minSdk = 29
         targetSdk = 35
-        versionCode = 8
-        versionName = "1.0.7"
+        versionCode = 9
+        versionName = "1.0.8"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         val cloudUrl = (project.findProperty("AV_CLOUD_URL") as String?)
@@ -64,6 +64,10 @@ android {
 
     buildTypes {
         debug {
+            if (System.getenv("AV_PREVIEW") == "true") {
+                applicationIdSuffix = ".preview"
+                versionNameSuffix = "-preview"
+            }
             val cloudUrl = (project.findProperty("AV_CLOUD_URL") as String?)
                 ?: System.getenv("AV_CLOUD_URL")
             if (!cloudUrl.isNullOrBlank()) {

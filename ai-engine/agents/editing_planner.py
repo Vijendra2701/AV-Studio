@@ -12,7 +12,7 @@ from av_ai.agents.creative_director import CreativeDirection, resolve_dimensions
 from av_ai.agents.meme_agent import plan_meme_operations
 from av_ai.agents.retention_agent import plan_retention_edits
 from av_ai.agents.sound_effect_agent import plan_sound_effect_operations
-from av_ai.agents.youtube_director import build_youtube_structure
+from av_ai.agents.youtube_director import build_youtube_structure, requested
 from av_audio.analysis.audio_analyzer import compute_clean_speech_spans, detect_filler_and_repeat_spans
 from av_audio.voice_preservation.guard import enforce_voice_preservation
 from av_backend.schemas.editing_plan import (
@@ -248,9 +248,34 @@ def build_editing_plan(
     # Add autonomous SFX / B-roll / Meme operations requested in the command
     total_dur = sum((t.end_seconds - t.start_seconds) / t.speed for t in plan.operations if isinstance(t, TrimOperation)) or 5.0
     analyses = [m.get("analysis_json") or {} for m in media_items]
+    text = intent.raw_instruction.lower()
+    if prior_plan and intent.is_revision:
+        sub = requested(text, "subscribe|subscription|सब्सक्राइब")
+        bell = requested(text, r"bell(?! (?:sound|sfx|audio))|ghanti|घंटी")
+        if sub is not None or bell is not None:
+            old = [o for o in plan.operations if getattr(o, "graphic_kind", "") in {"subscribe_cta","bell_cta"}]
+            keep = {item for o in old for item in o.items}
+            plan.operations = [o for o in plan.operations if o not in old]
+            for key, value in (("subscribe",sub),("bell",bell)):
+                if value is False:
+                    keep.discard(key)
+                if value is True:
+                    keep.add(key)
+            if keep:
+                import copy
+                updated = copy.copy(intent)
+                updated.raw_instruction = " ".join(sorted(keep))
+                timing = re.search(r"(?:at|after)\s+\d+(?:\.\d+)?\s*s", text)
+                if timing:
+                    updated.raw_instruction += " " + timing[0]
+                elif old:
+                    updated.raw_instruction += f" at {old[0].start_seconds}s"
+                if "top right" in text:
+                    updated.raw_instruction += " top right"
+                plan.operations.extend(build_youtube_structure(intent=updated, media_analyses=analyses, total_duration=total_dur).graphics)
     sfx_ops = plan_sound_effect_operations(intent, total_dur)
     meme_ops, meme_sfx = plan_meme_operations(intent, analyses, total_dur)
-    broll_ops = extract_broll_cues(intent, analyses, total_dur)
+    broll_ops = extract_broll_cues(intent, analyses, total_dur) if intent.broll_requested or intent.broll_keywords else []
 
     if sfx_ops or meme_sfx:
         plan.operations = [op for op in plan.operations if not isinstance(op, SoundEffectOperation)]
@@ -520,7 +545,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
     operations.extend(yt_struct.graphics)
 
     # AI Audience Retention Editing
-    if style_prof:
+    if style_prof and intent.retention_requested:
         ret_cams, ret_mgs, ret_sfx = plan_retention_edits(
             style=style_prof,
             media_analyses=analyses,
@@ -542,7 +567,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
                 position="top_center",
             )
         )
-    if intent.cta_text or (brand_profile and brand_profile.get("tagline")):
+    if intent.cta_text or (brand_profile and brand_profile.get("tagline") and requested(intent.raw_instruction, "tagline")):
         cta = intent.cta_text or brand_profile["tagline"]
         if total_est > 4.0:
             operations.append(
@@ -577,7 +602,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
                 duck_under_speech=True,
             )
         )
-    elif (intent.music_requested or not intent.audio_choice and direction.creative_style in {"premium_cinematic", "product_commercial"}) and intent.music_volume_delta != "mute":
+    elif intent.music_requested and intent.music_volume_delta != "mute":
         operations.append(
             BackgroundMusicOperation(
                 source="authorized_library",
@@ -627,7 +652,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         auto_sync_media=intent.auto_sync_media,
         youtube_mode=is_yt,
         filler_removal_enabled=intent.filler_removal_requested,
-        retention_applied=bool(style_prof and style_prof.enable_retention_zooms) or intent.retention_requested,
+        retention_applied=intent.retention_requested,
         chapters=yt_struct.chapters,
         voice_policy=voice_policy,
         operations=operations,

@@ -42,7 +42,7 @@ from av_video.effects.filter_builder import (
 )
 from av_video.graphics.motion_graphics import (
     render_motion_graphic_png,
-    render_subscribe_phase_png,
+    engagement_frames,
 )
 from av_video.subtitles.subtitle_builder import (
     SubtitleSegment,
@@ -728,18 +728,14 @@ def execute_editing_plan(
             )
             cur_v = f"[v_mg_{gi}]"
             continue
-        if mop.graphic_kind in {"subscribe_cta", "bell_cta"} and en - st >= 1.2:
-            mid = round(st + (en - st) * 0.45, 2)
-            p1, gx, gy = render_subscribe_phase_png(mop, target_w, target_h, work_dir / f"mg_{gi}_p1.png", phase=1)
-            p2, _, _ = render_subscribe_phase_png(mop, target_w, target_h, work_dir / f"mg_{gi}_p2.png", phase=2)
-            inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", p1.name])
-            si1 = next_idx
+        if mop.graphic_kind in {"subscribe_cta", "bell_cta"}:
+            engagement_frames(mop, target_w, target_h, work_dir, gi, en-st)
+            inputs.extend(["-framerate", "24", "-i", f"cta{gi}_%03d.png"])
+            filter_parts.append(f"[{next_idx}:v]setpts=PTS-STARTPTS+{st:.4f}/TB[cta{gi}]")
             next_idx += 1
-            inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", p2.name])
-            si2 = next_idx
-            next_idx += 1
-            filter_parts.append(f"{cur_v}[{si1}:v]overlay=x='{gx}':y='{gy}':enable='between(t,{st:.2f},{mid:.2f})'[v_mg_{gi}a]")
-            filter_parts.append(f"[v_mg_{gi}a][{si2}:v]overlay=x='{gx}':y='{gy}':enable='between(t,{mid:.2f},{en:.2f})'[v_mg_{gi}]")
+            x = "W-w-W*0.05" if mop.position.endswith("right") else "(W-w)/2"
+            y = "H*0.08" if mop.position.startswith("top") else "H-h-H*0.21"
+            filter_parts.append(f"{cur_v}[cta{gi}]overlay=x='{x}':y='{y}':eof_action=pass:repeatlast=0:enable='between(t,{st:.4f},{en:.4f})'[v_mg_{gi}]")
             cur_v = f"[v_mg_{gi}]"
             continue
         mg_png, gx, gy = render_motion_graphic_png(mop, target_w, target_h, work_dir / f"mg_{gi}.png")
