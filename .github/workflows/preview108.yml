@@ -1,0 +1,706 @@
+name: AV Studio 1.0.8 preview
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/preview108.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  prepare:
+    if: github.repository == 'Vijendra2701/AV-Studio' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      head: ${{ steps.apply.outputs.head }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: apply
+        run: |
+          cat > /tmp/edit.patch <<'PATCH'
+          diff --git a/ai-engine/agents/command_understanding.py b/ai-engine/agents/command_understanding.py
+          index a979013..61ef6c8 100644
+          --- a/ai-engine/agents/command_understanding.py
+          +++ b/ai-engine/agents/command_understanding.py
+          @@ -715,5 +715,5 @@ class CommandUnderstandingAgent:
+                       (r"\bshutter\b|\bcamera click\b", "camera shutter"),
+                       (r"\btyping\b|\bkeyboard\b", "keyboard typing"),
+          -            (r"\bnotification\b|\bbell\b", "notification bell"),
+          +            (r"\b(?:notification|bell) (?:bell )?(?:sound|sfx|audio)\b", "notification bell"),
+                       (r"\bheartbeat\b", "heartbeat sound"),
+                       (r"\bbass impact\b|\bcinematic impact\b|\bdramatic hit\b", "bass impact"),
+          @@ -748,3 +748,28 @@ class CommandUnderstandingAgent:
+                               intent.broll_keywords.append(topic)
+           
+          +        from av_ai.agents.youtube_director import requested
+          +        if requested(low, "subtitles?|captions?|कैप्शन") is False:
+          +            intent.subtitles_requested = False
+          +        if requested(low, "memes?|comedy|funny") is False:
+          +            intent.meme_requested = False
+          +            if intent.editing_style == "funny_meme":
+          +                intent.editing_style = "auto_ai_director"
+          +            intent.sfx_queries = [q for q in intent.sfx_queries if q != "cartoon pop boing"]
+          +            intent.sfx_requested = bool(intent.sfx_queries)
+          +        if requested(low, "b-?roll|stock footage") is False:
+          +            intent.broll_requested = False
+          +            intent.broll_keywords = []
+          +        if requested(low, "sfx|sound effects?") is False:
+          +            intent.sfx_requested = False
+          +            intent.sfx_queries = []
+          +        if requested(low, "zoom|retention") is False:
+          +            intent.retention_requested = False
+          +        if requested(low, "music|songs?|gaana") is False and not re.search(r"remove (the )?(original|existing|old) (music|song).*(add|replace)", low):
+          +            intent.music_requested = False
+          +            intent.music_action = "remove"
+          +            intent.music_volume_delta = "mute"
+          +        if requested(low, "intro") is not True:
+          +            intent.intro_hook_text = None
+          +        if requested(low, "colou?rs?|grading") is False or re.search(r"keep (?:the )?original colou?rs?", low):
+          +            intent.color_preset = "none"
+                   return intent
+          diff --git a/ai-engine/agents/creative_director.py b/ai-engine/agents/creative_director.py
+          index f280809..3a18d65 100644
+          --- a/ai-engine/agents/creative_director.py
+          +++ b/ai-engine/agents/creative_director.py
+          @@ -133,4 +133,8 @@ def direct_creative_plan(
+               sub_style = intent.subtitle_style or brand.get("caption_style_json", {}).get("style") or prefs.get("preferred_subtitle_style") or style_profile.subtitle_style
+           
+          +    # A platform selection alone is not a request to restyle footage.
+          +    if not (intent.color_preset or ref or intent.use_reference_style or
+          +            intent.editing_style not in (None, "", "auto_ai_director")):
+          +        color_preset = "none"
+               return CreativeDirection(
+                   creative_style=style,
+          @@ -144,5 +148,5 @@ def direct_creative_plan(
+                   music_volume=music_volume,
+                   subtitle_style=sub_style,
+          -        use_subtitles=intent.subtitles_requested or style_profile.default_subtitles or bool(prefs.get("always_subtitles", False)),
+          +        use_subtitles=intent.subtitles_requested,
+                   smart_reframe=(has_faces or aspect_ratio in {"9:16", "4:5", "1:1"}) and aspect_ratio != "original",
+                   stabilize=intent.stabilize or has_shaky,
+          diff --git a/ai-engine/agents/editing_planner.py b/ai-engine/agents/editing_planner.py
+          index 989ea98..d1cb154 100644
+          --- a/ai-engine/agents/editing_planner.py
+          +++ b/ai-engine/agents/editing_planner.py
+          @@ -13,5 +13,5 @@ from av_ai.agents.meme_agent import plan_meme_operations
+           from av_ai.agents.retention_agent import plan_retention_edits
+           from av_ai.agents.sound_effect_agent import plan_sound_effect_operations
+          -from av_ai.agents.youtube_director import build_youtube_structure
+          +from av_ai.agents.youtube_director import build_youtube_structure, requested
+           from av_audio.analysis.audio_analyzer import compute_clean_speech_spans, detect_filler_and_repeat_spans
+           from av_audio.voice_preservation.guard import enforce_voice_preservation
+          @@ -249,7 +249,32 @@ def build_editing_plan(
+               total_dur = sum((t.end_seconds - t.start_seconds) / t.speed for t in plan.operations if isinstance(t, TrimOperation)) or 5.0
+               analyses = [m.get("analysis_json") or {} for m in media_items]
+          +    text = intent.raw_instruction.lower()
+          +    if prior_plan and intent.is_revision:
+          +        sub = requested(text, "subscribe|subscription|सब्सक्राइब")
+          +        bell = requested(text, r"bell(?! (?:sound|sfx|audio))|ghanti|घंटी")
+          +        if sub is not None or bell is not None:
+          +            old = [o for o in plan.operations if getattr(o, "graphic_kind", "") in {"subscribe_cta","bell_cta"}]
+          +            keep = {item for o in old for item in o.items}
+          +            plan.operations = [o for o in plan.operations if o not in old]
+          +            for key, value in (("subscribe",sub),("bell",bell)):
+          +                if value is False:
+          +                    keep.discard(key)
+          +                if value is True:
+          +                    keep.add(key)
+          +            if keep:
+          +                import copy
+          +                updated = copy.copy(intent)
+          +                updated.raw_instruction = " ".join(sorted(keep))
+          +                timing = re.search(r"(?:at|after)\s+\d+(?:\.\d+)?\s*s", text)
+          +                if timing:
+          +                    updated.raw_instruction += " " + timing[0]
+          +                elif old:
+          +                    updated.raw_instruction += f" at {old[0].start_seconds}s"
+          +                if "top right" in text:
+          +                    updated.raw_instruction += " top right"
+          +                plan.operations.extend(build_youtube_structure(intent=updated, media_analyses=analyses, total_duration=total_dur).graphics)
+               sfx_ops = plan_sound_effect_operations(intent, total_dur)
+               meme_ops, meme_sfx = plan_meme_operations(intent, analyses, total_dur)
+          -    broll_ops = extract_broll_cues(intent, analyses, total_dur)
+          +    broll_ops = extract_broll_cues(intent, analyses, total_dur) if intent.broll_requested or intent.broll_keywords else []
+           
+               if sfx_ops or meme_sfx:
+          @@ -521,5 +546,5 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
+           
+               # AI Audience Retention Editing
+          -    if style_prof:
+          +    if style_prof and intent.retention_requested:
+                   ret_cams, ret_mgs, ret_sfx = plan_retention_edits(
+                       style=style_prof,
+          @@ -543,5 +568,5 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
+                       )
+                   )
+          -    if intent.cta_text or (brand_profile and brand_profile.get("tagline")):
+          +    if intent.cta_text or (brand_profile and brand_profile.get("tagline") and requested(intent.raw_instruction, "tagline")):
+                   cta = intent.cta_text or brand_profile["tagline"]
+                   if total_est > 4.0:
+          @@ -578,5 +603,5 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
+                       )
+                   )
+          -    elif (intent.music_requested or not intent.audio_choice and direction.creative_style in {"premium_cinematic", "product_commercial"}) and intent.music_volume_delta != "mute":
+          +    elif intent.music_requested and intent.music_volume_delta != "mute":
+                   operations.append(
+                       BackgroundMusicOperation(
+          @@ -628,5 +653,5 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
+                   youtube_mode=is_yt,
+                   filler_removal_enabled=intent.filler_removal_requested,
+          -        retention_applied=bool(style_prof and style_prof.enable_retention_zooms) or intent.retention_requested,
+          +        retention_applied=intent.retention_requested,
+                   chapters=yt_struct.chapters,
+                   voice_policy=voice_policy,
+          diff --git a/ai-engine/agents/youtube_director.py b/ai-engine/agents/youtube_director.py
+          index 9acd2d7..0ca35a5 100644
+          --- a/ai-engine/agents/youtube_director.py
+          +++ b/ai-engine/agents/youtube_director.py
+          @@ -3,4 +3,5 @@
+           from __future__ import annotations
+           
+          +import re
+           from dataclasses import dataclass
+           from typing import Any
+          @@ -16,4 +17,18 @@ class YouTubeStructureResult:
+           
+           
+          +def requested(text, pattern):
+          +    """Interpret direct requests and scoped exclusions, including Hinglish."""
+          +    result = None
+          +    for clause in re.split(r"[,.;!]|\b(?:but|instead|lekin)\b", text.lower().replace("’", "'")):
+          +        for hit in re.finditer(r"\b(?:" + pattern + r")\b", clause):
+          +            before = clause[:hit.start()]
+          +            after = clause[hit.end():]
+          +            neg = re.search(r"\b(no|without|skip|remove|avoid|never|don't|dont|do not|mat|nahi|nhi)\b", before)
+          +            if neg and re.search(r"\b(add|show|include|animate|lagao)\b", before[neg.end():]) and not before[neg.end():].strip().startswith(("add", "show", "include", "animate")):
+          +                neg = None
+          +            result = not (neg or re.match(r"\s*(?:(?:button|icon|animation|ko)\s+)?(?:mat|nahi|nhi|hatao|remove karo)\b", after))
+          +    return result
+          +
+          +
+           def build_youtube_structure(
+               *,
+          @@ -57,10 +72,12 @@ def build_youtube_structure(
+           
+               # Earned, duration-adapted engagement graphics (never obscure centered speaker or over-clutter short 9s videos)
+          -    wants_subscribe = any(k in low for k in ("subscribe", "bell", "youtube engagement", "like button", "end screen", "end-screen", "follow button", "outro"))
+          -    wants_youtube_pkg = youtube_mode or getattr(intent, "editing_style", "") == "professional_youtube"
+          +    sub = requested(low, "subscribe|subscription|सब्सक्राइब")
+          +    bell = requested(low, r"bell(?! (?:sound|sfx|audio))|ghanti|घंटी")
+          +    wants_subscribe = sub or bell
+          +    wants_youtube_pkg = requested(low, "chapters?|channel name|lower third")
+               cta_pos = "bottom_right" if total_duration < 12.0 else "bottom_third"
+           
+               if wants_youtube_pkg and total_duration >= 6.0:
+          -        if channel_name:
+          +        if channel_name and requested(low, "channel name|lower third"):
+                       graphics.append(
+                           MotionGraphicOperation(
+          @@ -75,5 +92,5 @@ def build_youtube_structure(
+                           )
+                       )
+          -        if len(chapters) >= 2 and total_duration >= 14.0:
+          +        if requested(low, "chapters?") and len(chapters) >= 2 and total_duration >= 14.0:
+                       ch = chapters[1]
+                       graphics.append(
+          @@ -90,20 +107,20 @@ def build_youtube_structure(
+                       )
+           
+          -    if (wants_subscribe or (wants_youtube_pkg and total_duration >= 7.0)) and not any(g.graphic_kind in {"subscribe_cta", "bell_cta"} for g in graphics):
+          -        dur_pill = 2.4 if total_duration >= 8.0 else max(1.4, total_duration * 0.45)
+          -        st = round(min(max(0.8, total_duration * 0.55), max(0.8, total_duration - dur_pill - 0.2)), 2)
+          -        graphics.append(
+          -            MotionGraphicOperation(
+          -                graphic_kind="bell_cta" if "bell" in low or wants_subscribe else "subscribe_cta",
+          -                title=channel_name or "Subscribe for More",
+          -                start_seconds=st,
+          -                end_seconds=round(min(total_duration - 0.15, st + dur_pill), 2),
+          -                position=cta_pos,
+          -                accent_color=accent,
+          -                animation="slide_up",
+          -            )
+          -        )
+          -
+          -    if ("like" in low or "share" in low or "comment" in low) and not any(g.graphic_kind == "like_comment_share" for g in graphics):
+          +    if wants_subscribe and total_duration >= 0.4:
+          +        span = min(3.0, total_duration * .80)
+          +        time = re.search(r"(?:at|after)\s+(\d+(?:\.\d+)?)\s*(?:s|sec|seconds?)\b", low)
+          +        st = float(time[1]) if time else min(total_duration * .60, total_duration - span - .05)
+          +        if st > total_duration - .25:
+          +            raise ValueError("Choose an animation time inside the clip.")
+          +        graphics.append(MotionGraphicOperation(
+          +            graphic_kind="bell_cta" if bell else "subscribe_cta",
+          +            title="Subscribe" if sub else "Notifications",
+          +            items=[k for k,v in (("subscribe", sub), ("bell", bell)) if v],
+          +            start_seconds=max(0, st), end_seconds=min(total_duration,st+span),
+          +            position="top_right" if "top right" in low else cta_pos,
+          +            accent_color=accent, animation="pop",
+          +        ))
+          +
+          +    if requested(low, "like button|like and share|share button|comment button") and not any(g.graphic_kind == "like_comment_share" for g in graphics):
+                   st = round(max(0.5, total_duration * 0.35), 2)
+                   graphics.append(
+          @@ -119,5 +136,5 @@ def build_youtube_structure(
+                   )
+           
+          -    if "end screen" in low or "end-screen" in low or "outro" in low or (wants_youtube_pkg and total_duration >= 20.0):
+          +    if requested(low, "end screen|end-screen|outro") and total_duration > 1:
+                   span_end = 2.0 if total_duration < 12.0 else 3.2
+                   st = round(max(0.8, total_duration - span_end), 2)
+          @@ -137,5 +154,4 @@ def build_youtube_structure(
+               # QR code only when user supplies a real URL
+               if "qr" in low:
+          -        import re
+           
+                   url_m = re.search(r"(https?://\S+|[a-z0-9.-]+\.(?:com|org|in|io|net)(?:/\S*)?)", intent.raw_instruction, re.IGNORECASE)
+          diff --git a/ai-engine/agents/youtube_palette.py b/ai-engine/agents/youtube_palette.py
+          new file mode 100644
+          index 0000000..7b45c67
+          --- /dev/null
+          +++ b/ai-engine/agents/youtube_palette.py
+          @@ -0,0 +1,41 @@
+          +"""Read public preview colours only. Never send a user-supplied URL to HTTP."""
+          +import asyncio
+          +import io
+          +import re
+          +
+          +import httpx
+          +from PIL import Image, ImageStat
+          +
+          +
+          +async def palette(video_id: str) -> str:
+          +    if not re.fullmatch(r"[A-Za-z0-9_-]{11}", video_id):
+          +        raise ValueError("Invalid YouTube reference ID.")
+          +
+          +    async def sample(number):
+          +        try:
+          +            async with client.stream("GET", f"https://i.ytimg.com/vi/{video_id}/{number}.jpg") as response:
+          +                if response.status_code != 200:
+          +                    return None
+          +                data = bytearray()
+          +                async for chunk in response.aiter_bytes():
+          +                    data.extend(chunk)
+          +                    if len(data) > 512000:
+          +                        return None
+          +            with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
+          +                if image.width * image.height > 1000000:
+          +                    return None
+          +                image = image.convert("RGB").resize((80,60)).crop((4,11,76,49))
+          +                return ImageStat.Stat(image).mean
+          +        except (OSError, httpx.HTTPError, Image.DecompressionBombError):
+          +            return None
+          +
+          +    async with httpx.AsyncClient(timeout=6, follow_redirects=False) as client:
+          +        samples = [s for s in await asyncio.gather(*(sample(i) for i in (1,2,3))) if s]
+          +    if not samples:
+          +        raise ValueError("YouTube previews unavailable. Check the link or attach a reference file.")
+          +    r,g,b = (sum(c)/len(samples) for c in zip(*samples))
+          +    if r-b > 16:
+          +        return "warm"
+          +    if b-r > 16:
+          +        return "cool"
+          +    return "moody" if (r+g+b)/3 < 85 else "natural"
+          diff --git a/ai-engine/orchestrator/pipeline.py b/ai-engine/orchestrator/pipeline.py
+          index 3eae611..df6aa60 100644
+          --- a/ai-engine/orchestrator/pipeline.py
+          +++ b/ai-engine/orchestrator/pipeline.py
+          @@ -4,4 +4,6 @@ from __future__ import annotations
+           
+           import logging
+          +import re
+          +from av_ai.agents.youtube_palette import palette
+           import shutil
+           from datetime import datetime, timezone
+          @@ -198,4 +200,7 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
+                                       ancestor_plan_obj = EditingPlanSchema.model_validate(anc_plan_row.plan_json)
+           
+          +        reference = re.match(r"^AVREF:([A-Za-z0-9_-]{11})\s+", instruction_text)
+          +        if reference:
+          +            instruction_text = instruction_text[reference.end():]
+                   cmd_agent = CommandUnderstandingAgent()
+                   intent = await cmd_agent.parse(
+          @@ -214,4 +219,7 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
+                   )
+           
+          +        if reference and intent.color_preset in (None, "professional_corporate", "product_ad"):
+          +            await _update_job(db, job, "understanding_instructions", 28.0, "Sampling YouTube preview colours")
+          +            intent.color_preset = await palette(reference[1])
+                   if intent.use_cloud_track or (intent.music_action == "add" and not intent.track_name
+                           and not intent.fresh_instrumental and not intent.internet_search_enabled
+          diff --git a/android/app/build.gradle.kts b/android/app/build.gradle.kts
+          index 8eb0df8..cab2f43 100644
+          --- a/android/app/build.gradle.kts
+          +++ b/android/app/build.gradle.kts
+          @@ -16,6 +16,6 @@ android {
+                   minSdk = 29
+                   targetSdk = 35
+          -        versionCode = 8
+          -        versionName = "1.0.7"
+          +        versionCode = 9
+          +        versionName = "1.0.8"
+           
+                   testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+          @@ -65,4 +65,8 @@ android {
+               buildTypes {
+                   debug {
+          +            if (System.getenv("AV_PREVIEW") == "true") {
+          +                applicationIdSuffix = ".preview"
+          +                versionNameSuffix = "-preview"
+          +            }
+                       val cloudUrl = (project.findProperty("AV_CLOUD_URL") as String?)
+                           ?: System.getenv("AV_CLOUD_URL")
+          diff --git a/android/app/src/main/java/com/avstudio/app/features/projects/ProjectScreens.kt b/android/app/src/main/java/com/avstudio/app/features/projects/ProjectScreens.kt
+          index 3e66d35..616d6d6 100644
+          --- a/android/app/src/main/java/com/avstudio/app/features/projects/ProjectScreens.kt
+          +++ b/android/app/src/main/java/com/avstudio/app/features/projects/ProjectScreens.kt
+          @@ -59,4 +59,23 @@ fun NewProjectScreen(
+               var showAllStylesDialog by remember { mutableStateOf(false) }
+               var selectedBrandId by remember { mutableStateOf<String?>(null) }
+          +    var youtubeLink by rememberSaveable { mutableStateOf("") }
+          +    val youtubeId = remember(youtubeLink) {
+          +        runCatching {
+          +            val uri = android.net.Uri.parse(youtubeLink.trim())
+          +            val path = uri.pathSegments
+          +            require(uri.scheme == "https" && uri.userInfo == null && uri.port == -1)
+          +            when (uri.host?.lowercase()) {
+          +                "youtu.be" -> path.singleOrNull()
+          +                "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com" ->
+          +                    when {
+          +                        path == listOf("watch") -> uri.getQueryParameter("v")
+          +                        path.size == 2 && path.first() in listOf("shorts", "live", "embed") -> path.last()
+          +                        else -> null
+          +                    }
+          +                else -> null
+          +            }?.takeIf { it.matches(Regex("[a-zA-Z0-9_-]{11}")) }
+          +        }.getOrNull()
+          +    }
+          +    val invalidLink = youtubeLink.isNotBlank() && youtubeId == null
+               var instruction by remember { mutableStateOf("") }
+               var multiClipCount by remember { mutableStateOf(1) }
+          @@ -157,5 +176,21 @@ fun NewProjectScreen(
+                           Icon(Icons.Default.Style, null)
+                           Spacer(Modifier.width(6.dp))
+          -                Text("Add Reference Video (Optional Style Clone)")
+          +                Text("Upload reference video")
+          +            }
+          +            OutlinedTextField(
+          +                value = youtubeLink,
+          +                onValueChange = { youtubeLink = it.trim() },
+          +                singleLine = true,
+          +                isError = invalidLink,
+          +                label = { Text("YouTube reference URL (optional)") },
+          +                placeholder = { Text("https://youtu.be/…") },
+          +                supportingText = {
+          +                    Text(if (invalidLink) "Paste an HTTPS YouTube video or Shorts link."
+          +                    else "Uses public preview colours only. Explicit colour commands take priority. Upload a clip for pacing.")
+          +                },
+          +                modifier = Modifier.fillMaxWidth()
+          +            )
+          +            if (youtubeId != null) {
+          +                TextButton(onClick = { youtubeLink = "" }) { Text("Remove YouTube reference") }
+                       }
+           
+          @@ -339,5 +374,6 @@ fun NewProjectScreen(
+                                       selectedBrandId,
+                                       pickedItems.toList(),
+          -                            audioInstruction(instruction.ifBlank { "Create a professional engaging video" }, choice),
+          +                            (youtubeId?.let { "AVREF:$it " } ?: "") +
+          +                                audioInstruction(instruction.ifBlank { if (youtubeId == null) "Create a professional engaging video" else "Apply reference palette" }, choice),
+                                       if (state.recordedVoiceFile != null) "voice" else "text",
+                                       if (multiClipCount > 1) multiClipCount else null,
+          @@ -349,5 +385,5 @@ fun NewProjectScreen(
+                               }
+                           },
+          -                enabled = !submitted && !state.isBusy && !missingSong && pickedItems.any { it.mediaType == "video" || it.mediaType == "image" },
+          +                enabled = !invalidLink && !submitted && !state.isBusy && !missingSong && pickedItems.any { it.mediaType == "video" || it.mediaType == "image" },
+                           modifier = Modifier.fillMaxWidth().height(54.dp),
+                           shape = RoundedCornerShape(14.dp),
+          diff --git a/backend/tests/test_precise_edit.py b/backend/tests/test_precise_edit.py
+          new file mode 100644
+          index 0000000..273bf2a
+          --- /dev/null
+          +++ b/backend/tests/test_precise_edit.py
+          @@ -0,0 +1,66 @@
+          +import pytest
+          +from av_ai.agents.command_understanding import CommandUnderstandingAgent
+          +from av_ai.agents.creative_director import direct_creative_plan
+          +from av_ai.agents.editing_planner import build_editing_plan
+          +from av_ai.agents.youtube_palette import palette
+          +
+          +
+          +async def draft(text, prior=None):
+          +    intent = await CommandUnderstandingAgent().parse(text, has_existing_plan=prior is not None, explicit_platform="youtube_video")
+          +    direction = direct_creative_plan(intent=intent, media_analyses=[{}])
+          +    media = [{"id":"clip", "media_type":"video", "duration_seconds":9, "width":640, "height":360}]
+          +    return build_editing_plan("project",intent,direction,media,prior_plan=prior)[0]
+          +
+          +
+          +@pytest.mark.asyncio
+          +async def test_precision():
+          +    p = await draft("Add only subscribe and bell animation at 2 seconds")
+          +    assert [op.type for op in p.operations] == ["trim","motion_graphic"]
+          +    assert p.operations[-1].items == ["subscribe","bell"]
+          +    assert p.operations[-1].start_seconds == 2
+          +    assert p.operations[0].end_seconds == 9
+          +    q = await draft("remove the bell",p)
+          +    assert q.operations[-1].items == ["subscribe"]
+          +    assert p.operations[-1].items == ["subscribe","bell"]
+          +    r = await draft("Edit like this video without subscribe, no bell, no captions, no music")
+          +    assert [op.type for op in r.operations] == ["trim"]
+          +    with pytest.raises(ValueError):
+          +        await palette("https://example.org")
+          +
+          +
+          +@pytest.mark.asyncio
+          +async def test_animation_in_final_export(tmp_path):
+          +    import subprocess
+          +    import cv2
+          +    from av_video.rendering.renderer import execute_editing_plan
+          +    p = await draft("Add subscribe and bell at 2 seconds")
+          +    src, out = tmp_path/"src.mp4", tmp_path/"out.mp4"
+          +    subprocess.run(["ffmpeg","-loglevel","error","-f","lavfi","-i","color=black:s=640x360:d=9","-pix_fmt","yuv420p",str(src)],check=True)
+          +    result = execute_editing_plan(p, {"clip":(src,"video",{})}, tmp_path/"work", out)
+          +    cap = cv2.VideoCapture(str(out))
+          +    assert abs(cap.get(cv2.CAP_PROP_FRAME_COUNT)/cap.get(cv2.CAP_PROP_FPS)-9)<.1
+          +    def frame(t):
+          +        cap.set(cv2.CAP_PROP_POS_MSEC, t*1000)
+          +        ok, im = cap.read()
+          +        assert ok
+          +        return im
+          +    assert frame(1).max()<15
+          +    assert frame(2.8).max()>160
+          +    assert cv2.absdiff(frame(2.8),frame(3.8)).mean()>.4
+          +    assert frame(6).max()<15
+          +    cap.release()
+          +
+          +
+          +@pytest.mark.asyncio
+          +async def test_preview_colors(monkeypatch):
+          +    import io
+          +    import httpx
+          +    from PIL import Image
+          +    buf = io.BytesIO()
+          +    Image.new("RGB", (120,90), (210,120,50)).save(buf,format="JPEG")
+          +    def respond(request):
+          +        assert request.url.host == "i.ytimg.com"
+          +        return httpx.Response(200,content=buf.getvalue())
+          +    client = httpx.AsyncClient
+          +    monkeypatch.setattr(httpx,"AsyncClient",lambda **kw: client(transport=httpx.MockTransport(respond),**kw))
+          +    assert await palette("abcdefghijk") == "warm"
+          diff --git a/video-engine/graphics/motion_graphics.py b/video-engine/graphics/motion_graphics.py
+          index 1f57cc6..0116c8a 100644
+          --- a/video-engine/graphics/motion_graphics.py
+          +++ b/video-engine/graphics/motion_graphics.py
+          @@ -41,52 +41,59 @@ def _load_font(size: int, bold: bool = True):
+           
+           
+          -def render_subscribe_phase_png(
+          -    op: MotionGraphicOperation,
+          -    frame_w: int,
+          -    frame_h: int,
+          -    out_path: Path,
+          -    phase: int = 1,
+          -) -> tuple[Path, str, str]:
+          -    """
+          -    Render vector-drawn animated Subscribe -> Subscribed + Ringing Bell + Pointer Click state frames.
+          -    Phase 1: Vibrant Subscribe button + mouse pointer approaching click target.
+          -    Phase 2: Subscribed checkmark pill + gold ringing bell + click burst ring.
+          -    """
+          -    base_dim = min(frame_w, frame_h)
+          -    sub_sz = max(18, int(base_dim * 0.028))
+          -    f_sub = _load_font(sub_sz, bold=True)
+          -    accent = _hex_rgba(op.accent_color, 255)
+          -    dark_bg = (14, 14, 22, 238)
+          -    margin = max(20, int(base_dim * 0.04))
+          -
+          -    w, h = min(frame_w - 40, max(360, int(frame_w * 0.56))), max(92, int(sub_sz * 3.1))
+          -    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+          -    d = ImageDraw.Draw(img)
+          -    d.rounded_rectangle([(0, 0), (w - 1, h - 1)], radius=h // 2, fill=dark_bg, outline=accent, width=3)
+          -
+          -    btn_r = int(w * 0.44)
+          -    if phase == 1:
+          -        d.rounded_rectangle([(14, 14), (btn_r, h - 14)], radius=(h - 28) // 2, fill=(220, 38, 38, 255))
+          -        d.text((28, h // 2 - sub_sz // 2 - 2), "SUBSCRIBE", font=f_sub, fill=(255, 255, 255, 255))
+          -        # Vector pointer cursor bottom-right of button
+          -        cx, cy = btn_r - 12, h - 22
+          -        d.polygon([(cx, cy - 18), (cx, cy + 4), (cx + 7, cy - 1), (cx + 16, cy + 6), (cx + 20, cy + 1), (cx + 11, cy - 6), (cx + 19, cy - 9)], fill=(255, 255, 255, 255), outline=(0, 0, 0, 255))
+          -    else:
+          -        d.rounded_rectangle([(14, 14), (btn_r, h - 14)], radius=(h - 28) // 2, fill=(48, 48, 64, 255), outline=(74, 222, 128, 255), width=2)
+          -        d.text((26, h // 2 - sub_sz // 2 - 2), "SUBSCRIBED", font=f_sub, fill=(228, 228, 231, 255))
+          -        # Vector gold bell icon & ringing arcs
+          -        bx, by = btn_r - 28, h // 2
+          -        d.ellipse([(bx - 12, by - 12), (bx + 12, by + 10)], fill=(250, 204, 21, 255))
+          -        d.rectangle([(bx - 15, by + 6), (bx + 15, by + 11)], fill=(250, 204, 21, 255))
+          -        d.ellipse([(bx - 4, by + 10), (bx + 4, by + 16)], fill=(250, 204, 21, 255))
+          -        d.arc([(bx - 21, by - 18), (bx + 21, by + 16)], start=200, end=250, fill=(255, 255, 255, 230), width=3)
+          -        d.arc([(bx - 21, by - 18), (bx + 21, by + 16)], start=290, end=340, fill=(255, 255, 255, 230), width=3)
+          -
+          -    d.text((int(w * 0.48), h // 2 - sub_sz // 2 - 2), (op.title or "Join Channel")[:22], font=f_sub, fill=(228, 228, 231, 255))
+          -    out_path.parent.mkdir(parents=True, exist_ok=True)
+          -    img.save(out_path, format="PNG")
+          -    x_pos = f"W-w-{margin}" if op.position in {"bottom_right", "top_right"} else "(W-w)/2"
+          -    y_pos = f"H-h-{margin}" if op.position == "bottom_right" else f"H-h-{int(frame_h * 0.12)}"
+          -    return out_path, x_pos, y_pos
+          +def engagement_frames(op, width, height, folder, index, duration):
+          +    """Render a small transparent 24 fps sequence for just the active interval."""
+          +    sub = "subscribe" in op.items or not op.items
+          +    bell = op.graphic_kind == "bell_cta"
+          +    w = (360 if sub else 8) + (100 if bell else 0)
+          +    scale = min(1.8, width / (840 if width < height else 1250), height / 500)
+          +    size = (max(2, round(w*scale/2)*2), max(2, round(132*scale/2)*2))
+          +    count = max(2, math.ceil(duration*24))
+          +    font = _load_font(33)
+          +    def ease(x):
+          +        u = min(1, max(0,x))
+          +        return u*u*(3-2*u)
+          +    for k in range(count):
+          +        t = k/(count-1)
+          +        layer = Image.new("RGBA", (w,132))
+          +        d = ImageDraw.Draw(layer)
+          +        hit = t >= .4
+          +        if sub:
+          +            d.rounded_rectangle((9,27,349,117),44,fill="#100D2466")
+          +            d.rounded_rectangle((9,20,349,110),44,fill="#18162D" if hit else "#E4254C",
+          +                                outline="#B6FFE8" if hit else "#FF8897",width=3)
+          +            if hit:
+          +                d.line([(35,65),(46,76),(67,54)],"#63FFD3",7)
+          +            else:
+          +                d.polygon([(42,48),(42,82),(69,65)],"white")
+          +            d.text((205,64),"SUBSCRIBED" if hit else "SUBSCRIBE",font=font,anchor="mm",fill="white")
+          +        if bell:
+          +            ring = max(0,t-.46)
+          +            icon = Image.new("RGBA",(106,106))
+          +            pen = ImageDraw.Draw(icon)
+          +            gold = "#FFCA51" if ring else "white"
+          +            pen.ellipse((9,9,97,97),"#19172E",outline="#9188C2",width=2)
+          +            pen.ellipse((47,24,59,37),gold)
+          +            pen.rounded_rectangle((34,31,72,68),18,gold)
+          +            pen.polygon([(35,47),(71,47),(78,69),(28,69)],gold)
+          +            pen.ellipse((46,72,60,81),gold)
+          +            if ring:
+          +                for a in (-36,144):
+          +                    pen.arc((19,17,87,85),a,a+72,gold,4)
+          +            layer.alpha_composite(icon.rotate(32*math.sin(48*ring)*math.exp(-5*ring),
+          +                                   resample=Image.Resampling.BICUBIC),(w-107,12))
+          +        x = int((290 if sub else 50)+36*(1-ease((t-.14)/.26)))
+          +        y = int(79+68*(1-ease((t-.14)/.26)+ease((t-.45)/.18)))
+          +        if .4 <= t < .61:
+          +            r = int(9+49*ease((t-.4)/.21))
+          +            d.ellipse((x-r,y-r,x+r,y+r),outline=(255,242,173,int(255*(.61-t)/.21)),width=4)
+          +        d.polygon([(x,y),(x+4,y+40),(x+13,y+30),(x+23,y+46),(x+32,y+40),(x+22,y+25),(x+37,y+24)],
+          +                  fill="white",outline="#161327",width=3)
+          +        vis = ease(t/.17)*ease((1-t)/.15)
+          +        zoom = .81+.19*vis+.055*math.exp(-((t-.18)/.05)**2)-.075*math.exp(-((t-.4)/.035)**2)
+          +        frame = Image.new("RGBA",layer.size)
+          +        part = layer.resize((round(w*zoom),round(132*zoom)),Image.Resampling.LANCZOS)
+          +        frame.alpha_composite(part,((w-part.width)//2,round((132-part.height)/2+28*(1-vis))))
+          +        frame.putalpha(frame.getchannel("A").point(lambda a: a*vis))
+          +        frame.resize(size,Image.Resampling.LANCZOS).save(folder/f"cta{index}_{k:03}.png",compress_level=1)
+           
+           
+          diff --git a/video-engine/rendering/renderer.py b/video-engine/rendering/renderer.py
+          index b1ca477..bb08429 100644
+          --- a/video-engine/rendering/renderer.py
+          +++ b/video-engine/rendering/renderer.py
+          @@ -43,5 +43,5 @@ from av_video.effects.filter_builder import (
+           from av_video.graphics.motion_graphics import (
+               render_motion_graphic_png,
+          -    render_subscribe_phase_png,
+          +    engagement_frames,
+           )
+           from av_video.subtitles.subtitle_builder import (
+          @@ -729,16 +729,12 @@ def execute_editing_plan(
+                       cur_v = f"[v_mg_{gi}]"
+                       continue
+          -        if mop.graphic_kind in {"subscribe_cta", "bell_cta"} and en - st >= 1.2:
+          -            mid = round(st + (en - st) * 0.45, 2)
+          -            p1, gx, gy = render_subscribe_phase_png(mop, target_w, target_h, work_dir / f"mg_{gi}_p1.png", phase=1)
+          -            p2, _, _ = render_subscribe_phase_png(mop, target_w, target_h, work_dir / f"mg_{gi}_p2.png", phase=2)
+          -            inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", p1.name])
+          -            si1 = next_idx
+          +        if mop.graphic_kind in {"subscribe_cta", "bell_cta"}:
+          +            engagement_frames(mop, target_w, target_h, work_dir, gi, en-st)
+          +            inputs.extend(["-framerate", "24", "-i", f"cta{gi}_%03d.png"])
+          +            filter_parts.append(f"[{next_idx}:v]setpts=PTS-STARTPTS+{st:.4f}/TB[cta{gi}]")
+                       next_idx += 1
+          -            inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", p2.name])
+          -            si2 = next_idx
+          -            next_idx += 1
+          -            filter_parts.append(f"{cur_v}[{si1}:v]overlay=x='{gx}':y='{gy}':enable='between(t,{st:.2f},{mid:.2f})'[v_mg_{gi}a]")
+          -            filter_parts.append(f"[v_mg_{gi}a][{si2}:v]overlay=x='{gx}':y='{gy}':enable='between(t,{mid:.2f},{en:.2f})'[v_mg_{gi}]")
+          +            x = "W-w-W*0.05" if mop.position.endswith("right") else "(W-w)/2"
+          +            y = "H*0.08" if mop.position.startswith("top") else "H-h-H*0.21"
+          +            filter_parts.append(f"{cur_v}[cta{gi}]overlay=x='{x}':y='{y}':eof_action=pass:repeatlast=0:enable='between(t,{st:.4f},{en:.4f})'[v_mg_{gi}]")
+                       cur_v = f"[v_mg_{gi}]"
+                       continue
+          PATCH
+          if ! git apply --reverse --check /tmp/edit.patch 2>/dev/null; then
+            git apply /tmp/edit.patch
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add ai-engine android backend/tests video-engine
+            git commit -m "Respect explicit editing choices, sample YouTube preview colors and animate engagement controls"
+            git push origin HEAD:main
+          fi
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+  verify:
+    needs: prepare
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: sudo apt-get update && sudo apt-get install -y ffmpeg libgl1 fonts-noto-core fonts-noto-extra
+      - run: python -m pip install -e '.[postgres]'
+      - run: python -m pytest -q backend/tests --tb=short
+  apk:
+    needs: prepare
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.head }}
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - working-directory: android
+        env:
+          AV_PREVIEW: 'true'
+          AV_CLOUD_URL: ${{ vars.AV_CLOUD_URL }}
+        run: bash gradlew --no-daemon assembleStandardDebug assembleLiteDebug
+      - run: |
+          for flavor in standard lite; do
+            apk="android/app/build/outputs/apk/$flavor/debug/app-$flavor-debug.apk"
+            "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs "$apk"
+            "$ANDROID_HOME/build-tools/35.0.0/aapt" dump badging "$apk" | grep -E "^package:.*preview.*versionCode='9'"
+            cp "$apk" "AV-Studio-1.0.8-preview-$flavor.apk"
+          done
+          sha256sum *.apk > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview
+          path: |
+            *.apk
+            SHA256SUMS.txt
+  release:
+    needs: [prepare, verify, apk]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TARGET: ${{ needs.prepare.outputs.head }}
+        run: |
+          gh release create v1.0.8-preview.1 *.apk SHA256SUMS.txt --repo "$GITHUB_REPOSITORY" --target "$TARGET" --prerelease --title "AV Studio 1.0.8 Preview" --notes "Separate test installation with debug signature. Keep v1.0.7 installed. Choose standard or lite and sign in to the same cloud account. Local drafts and preferences stay in the original app. Includes YouTube public preview colour matching, more precise engagement commands and animated Subscribe and bell overlays. A link supplies colours only. Upload a reference clip for timing. Server features require the matching backend deployment."
