@@ -80,29 +80,48 @@ def _select_highlight_clips(
                 cuts.extend(filler_info["filler_spans"])
             if intent.repeat_removal_requested:
                 cuts.extend(filler_info["repeat_spans"])
+            silence_list = (audio_diag.get("silence_spans") or []) if intent.remove_silence else []
             spans = compute_clean_speech_spans(
                 dur,
-                audio_diag.get("silence_spans") or [],
+                silence_list,
                 cut_spans=cuts,
                 min_keep_dur=0.55,
             )
-            for sp_s, sp_e in spans:
-                s0 = max(start_floor, sp_s)
-                s1 = min(end_ceil, sp_e)
-                if s1 - s0 >= 0.45:
-                    candidates.append((0.9, item["id"], round(s0, 3), round(s1, 3)))
-            if candidates:
-                continue
+            kept_total = sum(max(0.0, min(end_ceil, b) - max(start_floor, a)) for a, b in spans)
+            # Guard: never allow false silence triggers on quiet/ambient tracks to chop >55% of source footage
+            if kept_total >= max(0.8, (end_ceil - start_floor) * 0.45):
+                added = False
+                for sp_s, sp_e in spans:
+                    s0 = max(start_floor, sp_s)
+                    s1 = min(end_ceil, sp_e)
+                    if s1 - s0 >= 0.45:
+                        candidates.append((0.9, item["id"], round(s0, 3), round(s1, 3)))
+                        added = True
+                if added:
+                    continue
 
         scenes = analysis.get("scenes", [])
         if scenes and len(scenes) > 1 and (target_total or clip_slot_idx > 0):
+            non_dup_spans: list[tuple[float, str, float, float]] = []
+            non_black_spans: list[tuple[float, str, float, float]] = []
             for sc in scenes:
-                if sc.get("is_black_frame") or sc.get("is_duplicate"):
+                if sc.get("is_black_frame"):
                     continue
                 s0 = max(start_floor, float(sc.get("start_seconds", 0.0)))
                 s1 = min(end_ceil, float(sc.get("end_seconds", dur)))
                 if s1 - s0 >= 0.8:
-                    candidates.append((float(sc.get("highlight_score", 0.5)), item["id"], round(s0, 3), round(s1, 3)))
+                    entry = (float(sc.get("highlight_score", 0.5)), item["id"], round(s0, 3), round(s1, 3))
+                    non_black_spans.append(entry)
+                    if not sc.get("is_duplicate"):
+                        non_dup_spans.append(entry)
+            non_dup_total = sum(c[3] - c[2] for c in non_dup_spans)
+            needed_span = min(end_ceil - start_floor, (target_total or 0.0) * speed)
+            if non_dup_spans and (not target_total or non_dup_total + 0.1 >= needed_span):
+                candidates.extend(non_dup_spans)
+            elif non_black_spans:
+                candidates.extend(non_black_spans)
+            else:
+                candidates.append((0.8, item["id"], round(start_floor, 3), round(end_ceil, 3)))
         else:
             candidates.append((0.8, item["id"], round(start_floor, 3), round(end_ceil, 3)))
 
@@ -584,6 +603,10 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         voice_style=intent.voice_style if intent.voice_style in {"none", "deeper", "higher", "female_style", "male_style", "cartoon", "robotic", "narrator_pro", "narrator_documentary", "narrator_funny"} else "none",
     )
 
+    tr_count = sum(1 for op in operations if isinstance(op, TransitionOperation))
+    tr_overlap = tr_count * (direction.transition_duration if tr_count else 0.0)
+    expected_dur = round(max(0.5, total_est - min(total_est * 0.35, tr_overlap)), 3)
+
     plan = EditingPlanSchema(
         project_id=project_id,
         instruction=intent.raw_instruction,
@@ -592,7 +615,9 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         editing_style=direction.editing_style,
         target_platform=direction.target_platform,
         target_duration_seconds=intent.target_duration_seconds,
-        aspect_ratio=direction.aspect_ratio if direction.aspect_ratio in {"9:16", "16:9", "1:1", "4:5", "4:3", "21:9", "original", "custom"} else "9:16",
+        expected_duration_seconds=expected_dur,
+        preserve_duration=bool(getattr(intent, "preserve_duration", True)),
+        aspect_ratio=direction.aspect_ratio if direction.aspect_ratio in {"9:16", "16:9", "1:1", "4:5", "4:3", "21:9", "original", "custom"} else "original",
         resolution=resolution,
         preserve_original_media=True,
         preserve_original_voice=True,

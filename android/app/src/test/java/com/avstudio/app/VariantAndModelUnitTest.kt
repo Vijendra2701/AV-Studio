@@ -1,12 +1,17 @@
 package com.avstudio.app
 
+import com.avstudio.app.data.local.AvStudioDatabase
+import com.avstudio.app.services.JobMonitorWorker
+import com.avstudio.core.model.AppUpdateInfoDto
 import com.avstudio.core.model.EditInstructionDto
 import com.avstudio.core.model.ExportRequestDto
 import com.avstudio.core.model.ProjectDto
+import com.avstudio.core.model.ThumbnailVariantDto
 import com.avstudio.core.model.VersionCompareDto
 import com.avstudio.core.model.YouTubeContentPackageDto
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -42,19 +47,21 @@ class VariantAndModelUnitTest {
         val instr = EditInstructionDto(
             instruction = "Add emotional music",
             editingStyle = "professional_youtube",
-            generateYoutubePackage = true
+            generateYoutubePackage = true,
+            clientRequestId = "req-123"
         )
         assertTrue(instr.internetSearchEnabled)
         assertTrue(instr.strictCc0Only)
         assertEquals("professional_youtube", instr.editingStyle)
         assertTrue(instr.generateYoutubePackage)
+        assertEquals("req-123", instr.clientRequestId)
         assertEquals("replace_with_music", audioPreferenceParam("song"))
         assertEquals("add_background_music", audioPreferenceParam("add_background_music"))
         assertEquals("change_voice", audioPreferenceParam("narrator_pro"))
     }
 
     @Test
-    fun `youtube studio catalog has 30 styles and export supports original fps h265 and bitrate`() {
+    fun `youtube studio catalog updates migration and background notifications are wired`() {
         assertEquals(30, ALL_30_EDITING_STYLES.size)
         assertTrue(ALL_30_EDITING_STYLES.any { it.first == "auto_ai_director" })
         assertTrue(ALL_30_EDITING_STYLES.any { it.first == "professional_youtube" })
@@ -77,9 +84,11 @@ class VariantAndModelUnitTest {
             projectId = "p1",
             versionId = "v2",
             titles = listOf("YouTube Guide"),
-            description = "Full Chapters"
+            description = "Full Chapters",
+            thumbnailVariants = listOf(ThumbnailVariantDto("minimal", "Minimal Studio", "https://example.com/t.jpg"))
         )
         assertEquals("YouTube Guide", yt.titles.first())
+        assertEquals(1, yt.thumbnailVariants.size)
 
         val cmp = VersionCompareDto(
             projectId = "p1",
@@ -94,5 +103,19 @@ class VariantAndModelUnitTest {
             qaPassedB = true
         )
         assertEquals(2, cmp.versionB)
+
+        // Background notification labels & update DTO + non-destructive migration
+        assertTrue(JobMonitorWorker.formatStageText("editing_video", "Editing", 45).contains("Progress: 45%"))
+        assertTrue(JobMonitorWorker.formatStageText("rendering", "Rendering", 85).contains("Rendering your video."))
+        assertNotNull(AvStudioDatabase.MIGRATION_1_2)
+        val upd = AppUpdateInfoDto(
+            latestVersionName = "1.0.6",
+            latestVersionCode = 7,
+            apkDownloadUrl = "https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.6/AV-Studio.apk",
+            liteApkDownloadUrl = "https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.6/AV-Studio-Lite.apk",
+            expectedSigningSha256 = "58c450aa",
+            releasePageUrl = "https://github.com/Vijendra2701/AV-Studio/releases/latest"
+        )
+        assertEquals(7, upd.latestVersionCode)
     }
 }

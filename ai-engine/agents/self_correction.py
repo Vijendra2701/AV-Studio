@@ -40,6 +40,16 @@ def apply_qa_self_correction(plan: EditingPlanSchema, qa: QACheckResult) -> tupl
                     op.volume = round(max(0.04, op.volume * 0.6), 3)
             actions.append("Enabled loudness normalization and reduced background music gain to prevent clipping.")
 
+        elif code == "unexpected_duration_truncation" and patched.expected_duration_seconds:
+            trims = [op for op in patched.operations if isinstance(op, TrimOperation)]
+            if trims:
+                target_span = patched.expected_duration_seconds
+                cur_span = sum((t.end_seconds - t.start_seconds) / t.speed for t in trims)
+                if cur_span < target_span - 0.5 and len(trims) == 1:
+                    trims[0].speed = 1.0
+                    trims[0].end_seconds = round(trims[0].start_seconds + target_span, 3)
+                    actions.append(f"Restored full {target_span:.2f}s clip duration after unexpected truncation.")
+
         elif code == "duration_overshoot" and patched.target_duration_seconds:
             trims = [op for op in patched.operations if isinstance(op, TrimOperation)]
             total = sum((t.end_seconds - t.start_seconds) / t.speed for t in trims)

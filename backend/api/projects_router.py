@@ -30,6 +30,7 @@ from av_backend.database.models import (
     ProjectVersion,
     User,
     YouTubeContentPackage,
+    YouTubeThumbnailVariant,
     new_uuid,
 )
 from av_backend.database.session import get_db
@@ -42,6 +43,7 @@ from av_backend.schemas.api_models import (
     ProjectCreateRequest,
     ProjectResponse,
     ProjectVersionResponse,
+    ThumbnailVariantResponse,
     VersionCompareResponse,
     YouTubeContentPackageResponse,
 )
@@ -187,6 +189,7 @@ async def _remove_selected(db, user_id, ids, history_only):
         (ProjectVersion, ("output_storage_key", "preview_thumbnail_key", "subtitle_srt_key", "subtitle_vtt_key")),
         (ExportFile, ("storage_key",)),
         (YouTubeContentPackage, ("thumbnail_storage_key",)),
+        (YouTubeThumbnailVariant, ("storage_key",)),
     ):
         rows = (await db.scalars(select(model).where(
             model.project_id.in_(ids), model.user_id == user_id))).all()
@@ -253,6 +256,43 @@ async def start_autonomous_edit(
     if payload.aspect_ratio:
         proj.aspect_ratio = payload.aspect_ratio
 
+    # Idempotent submission check: prevent duplicate concurrent jobs on mobile retries/reconnects
+    active_jobs = (
+        await db.scalars(
+            select(ProcessingJob)
+            .where(
+                ProcessingJob.project_id == proj.id,
+                ProcessingJob.user_id == user.id,
+                ProcessingJob.status.in_(["queued", "running"]),
+            )
+            .order_by(ProcessingJob.created_at.desc())
+        )
+    ).all()
+    if active_jobs:
+        if payload.client_request_id:
+            matching_req = [j for j in active_jobs if (j.payload_json or {}).get("client_request_id") == payload.client_request_id]
+            if matching_req:
+                return [
+                    ProcessingJobResponse(
+                        id=j.id, project_id=j.project_id, job_type=j.job_type, status=j.status,
+                        current_stage=j.current_stage, progress_percent=j.progress_percent, stage_message=j.stage_message,
+                        result_json=j.result_json, error_message=j.error_message, retry_count=j.retry_count,
+                        created_at=j.created_at, updated_at=j.updated_at, completed_at=j.completed_at,
+                    )
+                    for j in matching_req
+                ]
+        same_active = [j for j in active_jobs if (j.payload_json or {}).get("instruction") == payload.instruction]
+        if same_active:
+            return [
+                ProcessingJobResponse(
+                    id=j.id, project_id=j.project_id, job_type=j.job_type, status=j.status,
+                    current_stage=j.current_stage, progress_percent=j.progress_percent, stage_message=j.stage_message,
+                    result_json=j.result_json, error_message=j.error_message, retry_count=j.retry_count,
+                    created_at=j.created_at, updated_at=j.updated_at, completed_at=j.completed_at,
+                )
+                for j in same_active
+            ]
+
     lang = detect_command_language(payload.instruction)
     db.add(
         ProjectConversation(
@@ -295,6 +335,7 @@ async def start_autonomous_edit(
                 "audio_preference": payload.audio_preference,
                 "editing_style": payload.editing_style,
                 "generate_youtube_package": payload.generate_youtube_package,
+                "client_request_id": payload.client_request_id,
             },
         )
         db.add(job)
@@ -720,6 +761,19 @@ async def delete_project_version(
         if pkg.thumbnail_storage_key and pkg.thumbnail_storage_key.startswith(f"users/{user.id}/"):
             keys.add(pkg.thumbnail_storage_key)
 
+    yt_vars = (
+        await db.scalars(
+            select(YouTubeThumbnailVariant).where(
+                YouTubeThumbnailVariant.project_id == proj.id,
+                YouTubeThumbnailVariant.user_id == user.id,
+                YouTubeThumbnailVariant.package_id.in_([p.id for p in yt_pkgs] or ["__none__"]),
+            )
+        )
+    ).all()
+    for vrow in yt_vars:
+        if vrow.storage_key and vrow.storage_key.startswith(f"users/{user.id}/"):
+            keys.add(vrow.storage_key)
+
     cursor = await db.get(ProjectRevisionCursor, proj.id)
     if cursor:
         cursor.undo_stack_json = [v for v in (cursor.undo_stack_json or []) if v != ver.id]
@@ -961,6 +1015,7 @@ async def get_youtube_assistant_package(
                 chapters=chapters,
                 transcript_segments=segs,
                 brand_profile=brand_dict,
+                media_analyses=[m.analysis_json for m in media_rows if m.analysis_json],
                 ffmpeg_bin=settings.ffmpeg_path,
             )
             yt_thumb_key = ver.preview_thumbnail_key
@@ -969,29 +1024,46 @@ async def get_youtube_assistant_package(
                 yt_thumb_key, _, _ = storage.store_verified_file(
                     Path(cand_thumb), user.id, "yt_thumbnails", "yt_thumbnail.jpg", ver.id
                 )
+            pkg = YouTubeContentPackage(
+                project_id=proj.id,
+                user_id=user.id,
+                version_id=ver.id,
+                titles_json=yt_data["titles"],
+                description=yt_data["description"],
+                seo_keywords_json=yt_data["seo_keywords"],
+                hashtags_json=yt_data["hashtags"],
+                chapters_json=yt_data["chapters"],
+                summary=yt_data["summary"],
+                transcript_text=yt_data["transcript_text"],
+                pinned_comment=yt_data["pinned_comment"],
+                thumbnail_text=yt_data["thumbnail_text"],
+                thumbnail_suggestions_json=yt_data["thumbnail_suggestions"],
+                thumbnail_storage_key=yt_thumb_key,
+                shorts_suggestions_json=yt_data["shorts_suggestions"],
+                social_captions_json=yt_data["social_captions"],
+            )
+            db.add(pkg)
+            await db.flush()
+            for v_idx, tv in enumerate(yt_data.get("thumbnail_variants") or []):
+                vp = Path(tv["path"])
+                if vp.is_file():
+                    vkey, _, _ = storage.store_verified_file(
+                        vp, user.id, "yt_thumbnails", f"variant_{v_idx}_{tv['style']}.jpg", ver.id
+                    )
+                    db.add(
+                        YouTubeThumbnailVariant(
+                            package_id=pkg.id,
+                            project_id=proj.id,
+                            user_id=user.id,
+                            style=tv["style"],
+                            label=tv["label"],
+                            storage_key=vkey,
+                        )
+                    )
+            await db.commit()
+            await db.refresh(pkg)
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
-        pkg = YouTubeContentPackage(
-            project_id=proj.id,
-            user_id=user.id,
-            version_id=ver.id,
-            titles_json=yt_data["titles"],
-            description=yt_data["description"],
-            seo_keywords_json=yt_data["seo_keywords"],
-            hashtags_json=yt_data["hashtags"],
-            chapters_json=yt_data["chapters"],
-            summary=yt_data["summary"],
-            transcript_text=yt_data["transcript_text"],
-            pinned_comment=yt_data["pinned_comment"],
-            thumbnail_text=yt_data["thumbnail_text"],
-            thumbnail_suggestions_json=yt_data["thumbnail_suggestions"],
-            thumbnail_storage_key=yt_thumb_key,
-            shorts_suggestions_json=yt_data["shorts_suggestions"],
-            social_captions_json=yt_data["social_captions"],
-        )
-        db.add(pkg)
-        await db.commit()
-        await db.refresh(pkg)
 
     base = str(request.base_url).rstrip("/")
     thumb_url = (
@@ -1001,6 +1073,21 @@ async def get_youtube_assistant_package(
         if pkg.thumbnail_storage_key
         else None
     )
+    variant_rows = (
+        await db.scalars(
+            select(YouTubeThumbnailVariant)
+            .where(YouTubeThumbnailVariant.package_id == pkg.id, YouTubeThumbnailVariant.user_id == user.id)
+            .order_by(YouTubeThumbnailVariant.created_at.asc())
+        )
+    ).all()
+    variant_dtos = [
+        ThumbnailVariantResponse(
+            style=vr.style,
+            label=vr.label,
+            url=f"{build_signed_media_url(base, f'/api/v1/projects/{proj.id}/youtube-assistant/{pkg.id}/thumbnail', pkg.id, user.id)}&style={vr.style}",
+        )
+        for vr in variant_rows
+    ]
     return YouTubeContentPackageResponse(
         id=pkg.id,
         project_id=pkg.project_id,
@@ -1016,6 +1103,7 @@ async def get_youtube_assistant_package(
         thumbnail_text=pkg.thumbnail_text,
         thumbnail_suggestions=pkg.thumbnail_suggestions_json,
         thumbnail_url=thumb_url,
+        thumbnail_variants=variant_dtos,
         shorts_suggestions=pkg.shorts_suggestions_json,
         social_captions=pkg.social_captions_json,
         created_at=pkg.created_at,
@@ -1027,6 +1115,7 @@ async def get_youtube_package_thumbnail(
     project_id: str,
     package_id: str,
     request: Request,
+    style: str | None = Query(default=None),
     uid: str | None = Query(default=None),
     exp: int | None = Query(default=None),
     sig: str | None = Query(default=None),
@@ -1034,6 +1123,18 @@ async def get_youtube_package_thumbnail(
     db: AsyncSession = Depends(get_db),
 ):
     user_id = await resolve_media_user_id(package_id, request, uid, exp, sig, credentials, db)
+    if style:
+        var_row = await db.scalar(
+            select(YouTubeThumbnailVariant).where(
+                YouTubeThumbnailVariant.package_id == package_id,
+                YouTubeThumbnailVariant.project_id == project_id,
+                YouTubeThumbnailVariant.user_id == user_id,
+                YouTubeThumbnailVariant.style == style,
+            )
+        )
+        if var_row and var_row.storage_key:
+            path = StorageService().resolve_key(var_row.storage_key)
+            return stream_file_with_range(request, path, "image/jpeg", f"thumbnail_{style}.jpg")
     pkg = await db.scalar(
         select(YouTubeContentPackage).where(
             YouTubeContentPackage.id == package_id,
@@ -1044,4 +1145,4 @@ async def get_youtube_package_thumbnail(
     if not pkg or not pkg.thumbnail_storage_key:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thumbnail not found.")
     path = StorageService().resolve_key(pkg.thumbnail_storage_key)
-    return stream_file_with_range(request, path, "image/jpeg")
+    return stream_file_with_range(request, path, "image/jpeg", "thumbnail.jpg")

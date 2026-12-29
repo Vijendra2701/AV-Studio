@@ -7,11 +7,17 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import time
 
+import httpx
 from fastapi import APIRouter, Request
 
 from av_ai.providers.llm_provider import LLMProviderAdapter
 from av_backend.config import get_settings
+from av_backend.schemas.api_models import AppUpdateInfoResponse
+
+EXPECTED_RELEASE_CERT_SHA256 = "58c450aa26e3991f094423188cd2c501cad085fd2d3ef4a00c7b3a93f0c3899d"
+_UPDATE_CACHE: dict[str, object] = {"ts": 0.0, "data": None}
 
 router = APIRouter(prefix="/api/v1/system", tags=["System"])
 
@@ -103,3 +109,56 @@ async def capabilities() -> dict:
             + (["pixabay"] if settings.av_pixabay_api_key else []),
         },
     }
+
+
+def _parse_version_code(tag: str) -> int:
+    clean = tag.strip().lstrip("vV")
+    parts = [int(p) for p in clean.split(".") if p.isdigit()]
+    if len(parts) >= 3 and parts[0] == 1 and parts[1] == 0:
+        return parts[2] + 1  # 1.0.5 -> 6, 1.0.6 -> 7
+    return max(1, sum(parts))
+
+
+@router.get("/app-update", response_model=AppUpdateInfoResponse)
+async def check_app_update() -> AppUpdateInfoResponse:
+    now = time.monotonic()
+    cached = _UPDATE_CACHE.get("data")
+    if isinstance(cached, AppUpdateInfoResponse) and (now - float(_UPDATE_CACHE.get("ts") or 0.0)) < 300.0:
+        return cached
+
+    fallback = AppUpdateInfoResponse(
+        latest_version_name="1.0.6",
+        latest_version_code=7,
+        release_notes="Duration preservation fix, AI Director enhancements, background WorkManager multitasking, and in-app updater.",
+        apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.6/AV-Studio.apk",
+        lite_apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.6/AV-Studio-Lite.apk",
+        expected_signing_sha256=EXPECTED_RELEASE_CERT_SHA256,
+        release_page_url="https://github.com/Vijendra2701/AV-Studio/releases/latest",
+    )
+    try:
+        async with httpx.AsyncClient(timeout=12.0, follow_redirects=True) as client:
+            resp = await client.get(
+                "https://api.github.com/repos/Vijendra2701/AV-Studio/releases/latest",
+                headers={"Accept": "application/vnd.github+json", "User-Agent": "AV-Studio-Backend/1.0"},
+            )
+            if resp.status_code == 200:
+                rel = resp.json()
+                tag = str(rel.get("tag_name") or "v1.0.6")
+                assets = rel.get("assets") or []
+                std_url = next((a["browser_download_url"] for a in assets if a.get("name") == "AV-Studio.apk"), fallback.apk_download_url)
+                lite_url = next((a["browser_download_url"] for a in assets if a.get("name") == "AV-Studio-Lite.apk"), fallback.lite_apk_download_url)
+                info = AppUpdateInfoResponse(
+                    latest_version_name=tag.lstrip("vV"),
+                    latest_version_code=_parse_version_code(tag),
+                    release_notes=str(rel.get("body") or fallback.release_notes)[:3000],
+                    apk_download_url=std_url,
+                    lite_apk_download_url=lite_url,
+                    expected_signing_sha256=EXPECTED_RELEASE_CERT_SHA256,
+                    release_page_url=str(rel.get("html_url") or fallback.release_page_url),
+                )
+                _UPDATE_CACHE["ts"] = now
+                _UPDATE_CACHE["data"] = info
+                return info
+    except Exception:
+        pass
+    return fallback

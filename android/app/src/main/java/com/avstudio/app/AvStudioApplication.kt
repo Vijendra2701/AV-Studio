@@ -27,19 +27,28 @@ class AvStudioApplication : Application(), Configuration.Provider {
 
     private fun createNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val channel = NotificationChannel(
+            val nm = getSystemService(NotificationManager::class.java) ?: return
+            val progressChannel = NotificationChannel(
                 CHANNEL_PROCESSING,
                 "AV Studio AI Processing",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
                 description = "Background media uploads, AI rendering, and export progress"
             }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm?.createNotificationChannel(channel)
+            val resultChannel = NotificationChannel(
+                CHANNEL_RESULTS,
+                "AV Studio Completed & Alerts",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "Notifications when your edited video is ready or needs attention"
+            }
+            nm.createNotificationChannel(progressChannel)
+            nm.createNotificationChannel(resultChannel)
         }
     }
 
     companion object {
         const val CHANNEL_PROCESSING = "av_studio_processing"
+        const val CHANNEL_RESULTS = "av_studio_results"
     }
 }

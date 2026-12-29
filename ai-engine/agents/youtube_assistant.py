@@ -7,7 +7,29 @@ from pathlib import Path
 from typing import Any
 
 from av_video.analysis.inspector import extract_thumbnail
-from av_video.graphics.motion_graphics import create_branded_thumbnail
+from av_video.graphics.motion_graphics import create_branded_thumbnail, create_thumbnail_variations
+
+
+def _select_best_thumbnail_timestamp(media_analyses: list[dict[str, Any]] | None, duration_seconds: float) -> float:
+    """Pick sharpest, best-lit, expressive non-dark/non-blurry keyframe timestamp."""
+    if not media_analyses:
+        return min(1.0, max(0.1, duration_seconds * 0.25))
+    best_t = min(1.0, max(0.1, duration_seconds * 0.25))
+    best_score = -1.0
+    for m in media_analyses:
+        for sc in m.get("scenes") or []:
+            if sc.get("is_black_frame") or sc.get("is_dark") or sc.get("is_blurry"):
+                continue
+            score = float(sc.get("highlight_score") or 0.5)
+            if sc.get("face_detected"):
+                score += 0.25
+            st = float(sc.get("start_seconds") or 0.0)
+            en = float(sc.get("end_seconds") or st + 1.0)
+            mid = min(max(0.1, (st + en) * 0.5), max(0.1, duration_seconds - 0.1))
+            if score > best_score:
+                best_score = score
+                best_t = mid
+    return round(best_t, 2)
 
 
 def _fmt_chapter_ts(seconds: float) -> str:
@@ -27,6 +49,7 @@ def generate_youtube_content_package(
     chapters: list[dict[str, Any]],
     transcript_segments: list[Any],
     brand_profile: dict[str, Any] | None = None,
+    media_analyses: list[dict[str, Any]] | None = None,
     ffmpeg_bin: str = "ffmpeg",
 ) -> dict[str, Any]:
     """
@@ -66,14 +89,26 @@ def generate_youtube_content_package(
 
     thumb_text = lead_kw.upper()[:28] if keywords else "HIGHLIGHTS"
     raw_frame = work_dir / "yt_raw_frame.jpg"
-    branded_thumb = work_dir / "yt_thumbnail.jpg"
     thumb_path_out: Path | None = None
+    thumb_variants: list[dict[str, Any]] = []
     try:
-        extract_thumbnail(rendered_video_path, raw_frame, at_seconds=min(1.0, duration_seconds * 0.25), ffmpeg_bin=ffmpeg_bin)
+        best_t = _select_best_thumbnail_timestamp(media_analyses, duration_seconds)
+        extract_thumbnail(rendered_video_path, raw_frame, at_seconds=best_t, ffmpeg_bin=ffmpeg_bin)
         accent = (brand_profile or {}).get("accent_color", "#7C3AED")
-        thumb_path_out = create_branded_thumbnail(raw_frame, branded_thumb, thumb_text, accent_hex=accent)
+        thumb_variants = create_thumbnail_variations(
+            raw_frame,
+            work_dir / "yt_thumb_vars",
+            thumb_text,
+            subtitle=channel[:30],
+            accent_hex=accent,
+        )
+        if thumb_variants:
+            thumb_path_out = thumb_variants[0]["path"]
+        else:
+            thumb_path_out = create_branded_thumbnail(raw_frame, work_dir / "yt_thumbnail.jpg", thumb_text, accent_hex=accent)
     except Exception:
         thumb_path_out = None
+        thumb_variants = []
 
     shorts_suggestions = []
     if duration_seconds >= 8.0:
@@ -100,6 +135,7 @@ def generate_youtube_content_package(
             "High-contrast split comparison before vs after frame",
         ],
         "thumbnail_path": thumb_path_out,
+        "thumbnail_variants": thumb_variants,
         "shorts_suggestions": shorts_suggestions,
         "social_captions": {
             "youtube_shorts": f"{titles[0]} {' '.join(hashtags[:3])}",

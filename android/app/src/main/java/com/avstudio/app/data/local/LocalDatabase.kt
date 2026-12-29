@@ -40,6 +40,26 @@ data class UploadCheckpointEntity(
     val completed: Boolean
 )
 
+@Entity(tableName = "pending_upload_jobs")
+data class PendingUploadJobEntity(
+    @PrimaryKey val workId: String,
+    val projectId: String,
+    val title: String,
+    val platform: String,
+    val aspectRatio: String,
+    val brandProfileId: String?,
+    val stagedMediaJson: String,
+    val instruction: String,
+    val inputMode: String,
+    val multiClipCount: Int?,
+    val internetOptionsJson: String,
+    val audioPreference: String,
+    val editingStyle: String?,
+    val generateYoutubePackage: Boolean,
+    val status: String,
+    val createdAtEpochMs: Long
+)
+
 @Dao
 interface ProjectCacheDao {
     @Query("SELECT * FROM cached_projects ORDER BY updatedAt DESC")
@@ -74,13 +94,59 @@ interface ProjectCacheDao {
 
     @Query("DELETE FROM active_jobs")
     suspend fun clearJobs()
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertPendingUploadJob(job: PendingUploadJobEntity)
+
+    @Query("SELECT * FROM pending_upload_jobs WHERE workId = :workId LIMIT 1")
+    suspend fun getPendingUploadJob(workId: String): PendingUploadJobEntity?
+
+    @Query("SELECT * FROM pending_upload_jobs WHERE status IN ('uploading', 'queued') ORDER BY createdAtEpochMs DESC")
+    suspend fun listActivePendingUploadJobs(): List<PendingUploadJobEntity>
+
+    @Query("UPDATE pending_upload_jobs SET status = :status WHERE workId = :workId")
+    suspend fun updatePendingUploadStatus(workId: String, status: String)
 }
 
 @Database(
-    entities = [CachedProjectEntity::class, ActiveJobEntity::class, UploadCheckpointEntity::class],
-    version = 1,
+    entities = [
+        CachedProjectEntity::class,
+        ActiveJobEntity::class,
+        UploadCheckpointEntity::class,
+        PendingUploadJobEntity::class
+    ],
+    version = 2,
     exportSchema = false
 )
 abstract class AvStudioDatabase : RoomDatabase() {
     abstract fun projectCacheDao(): ProjectCacheDao
+
+    companion object {
+        val MIGRATION_1_2 = object : androidx.room.migration.Migration(1, 2) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `pending_upload_jobs` (
+                        `workId` TEXT NOT NULL PRIMARY KEY,
+                        `projectId` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `platform` TEXT NOT NULL,
+                        `aspectRatio` TEXT NOT NULL,
+                        `brandProfileId` TEXT,
+                        `stagedMediaJson` TEXT NOT NULL,
+                        `instruction` TEXT NOT NULL,
+                        `inputMode` TEXT NOT NULL,
+                        `multiClipCount` INTEGER,
+                        `internetOptionsJson` TEXT NOT NULL,
+                        `audioPreference` TEXT NOT NULL,
+                        `editingStyle` TEXT,
+                        `generateYoutubePackage` INTEGER NOT NULL,
+                        `status` TEXT NOT NULL,
+                        `createdAtEpochMs` INTEGER NOT NULL
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+    }
 }

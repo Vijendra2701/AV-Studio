@@ -144,11 +144,23 @@ def inspect_rendered_video(
                 }
             )
 
-    # 2. Duration check
-    if "duration" in plan.quality_checks and plan.target_duration_seconds is not None and probe.duration_seconds:
-        diff = abs(probe.duration_seconds - plan.target_duration_seconds)
-        # Only flag if rendered output significantly overshoots target duration
-        if probe.duration_seconds > plan.target_duration_seconds + 2.5:
+    # 2. Strict duration validation (prevent unexpected truncation AND overshoot)
+    expected_dur = plan.target_duration_seconds or plan.expected_duration_seconds
+    if "duration" in plan.quality_checks and expected_dur is not None and probe.duration_seconds:
+        diff = abs(probe.duration_seconds - expected_dur)
+        tol = max(0.55, expected_dur * 0.06)
+        if probe.duration_seconds + tol < expected_dur:
+            issues.append(
+                {
+                    "code": "unexpected_duration_truncation",
+                    "severity": "critical",
+                    "message": (
+                        f"Rendered duration {probe.duration_seconds:.2f}s is unexpectedly shorter than "
+                        f"expected {expected_dur:.2f}s."
+                    ),
+                }
+            )
+        elif plan.target_duration_seconds is not None and probe.duration_seconds > plan.target_duration_seconds + 2.5:
             issues.append(
                 {
                     "code": "duration_overshoot",

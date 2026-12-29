@@ -40,7 +40,10 @@ from av_video.effects.filter_builder import (
     build_scale_pad_or_reframe,
     build_transform_filters,
 )
-from av_video.graphics.motion_graphics import render_motion_graphic_png
+from av_video.graphics.motion_graphics import (
+    render_motion_graphic_png,
+    render_subscribe_phase_png,
+)
 from av_video.subtitles.subtitle_builder import (
     SubtitleSegment,
     clip_segments_to_duration,
@@ -339,7 +342,7 @@ def execute_editing_plan(
                     afilters.append(f"atempo={spd:.4f}")
                 if audio_filter_chain and not plan.voice_policy.restore_original_voice:
                     afilters.append(audio_filter_chain)
-                afilters.append("aresample=48000:async=1")
+                afilters.append(f"aresample=48000:async=1,apad=whole_dur={seg_dur:.3f},atrim=0:{seg_dur:.3f},asetpts=PTS-STARTPTS")
                 cmd = [
                     ffmpeg_bin,
                     "-y",
@@ -725,6 +728,20 @@ def execute_editing_plan(
             )
             cur_v = f"[v_mg_{gi}]"
             continue
+        if mop.graphic_kind in {"subscribe_cta", "bell_cta"} and en - st >= 1.2:
+            mid = round(st + (en - st) * 0.45, 2)
+            p1, gx, gy = render_subscribe_phase_png(mop, target_w, target_h, work_dir / f"mg_{gi}_p1.png", phase=1)
+            p2, _, _ = render_subscribe_phase_png(mop, target_w, target_h, work_dir / f"mg_{gi}_p2.png", phase=2)
+            inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", p1.name])
+            si1 = next_idx
+            next_idx += 1
+            inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", p2.name])
+            si2 = next_idx
+            next_idx += 1
+            filter_parts.append(f"{cur_v}[{si1}:v]overlay=x='{gx}':y='{gy}':enable='between(t,{st:.2f},{mid:.2f})'[v_mg_{gi}a]")
+            filter_parts.append(f"[v_mg_{gi}a][{si2}:v]overlay=x='{gx}':y='{gy}':enable='between(t,{mid:.2f},{en:.2f})'[v_mg_{gi}]")
+            cur_v = f"[v_mg_{gi}]"
+            continue
         mg_png, gx, gy = render_motion_graphic_png(mop, target_w, target_h, work_dir / f"mg_{gi}.png")
         inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", mg_png.name])
         si = next_idx
@@ -764,7 +781,7 @@ def execute_editing_plan(
         next_idx += 1
         fade_out_start = max(0.0, total_dur - mop.fade_out_seconds)
         music_chain = (
-            f"[{si}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"[{si}:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
             f"afade=t=in:st=0:d={mop.fade_in_seconds:.2f},"
             f"afade=t=out:st={fade_out_start:.2f}:d={mop.fade_out_seconds:.2f},"
             f"volume={mop.volume:.3f}[bgm]"

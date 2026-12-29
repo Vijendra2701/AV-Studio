@@ -4,27 +4,35 @@ import android.content.Context
 import android.net.Uri
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.avstudio.app.data.AppUpdater
 import com.avstudio.app.data.ChunkedUploadManager
 import com.avstudio.app.data.SettingsDataStore
 import com.avstudio.app.data.local.ActiveJobEntity
 import com.avstudio.app.data.local.CachedProjectEntity
+import com.avstudio.app.data.local.PendingUploadJobEntity
 import com.avstudio.app.data.local.ProjectCacheDao
 import com.avstudio.app.domain.HybridTaskRouter
 import com.avstudio.app.features.export.ExportSaver
 import com.avstudio.app.features.voice_commands.VoiceCommandRecorder
 import com.avstudio.app.services.JobMonitorWorker
+import com.avstudio.app.services.StagedMediaSpec
+import com.avstudio.app.services.UploadAndEditWorker
 import com.avstudio.core.model.*
 import com.avstudio.core.network.AvStudioApi
 import com.avstudio.core.security.TokenStore
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import java.io.File
+import java.util.UUID
 import javax.inject.Inject
 
 data class PendingUploadItem(
@@ -68,7 +76,13 @@ data class AppUiState(
     val isRecordingVoice: Boolean = false,
     val recordedVoiceFile: File? = null,
     val voiceTranscriptDraft: String = "",
-    val devAuthTokenHint: String? = null
+    val devAuthTokenHint: String? = null,
+    val updateInfo: AppUpdateInfoDto? = null,
+    val updateDownloadProgress: Float? = null,
+    val downloadedUpdateFile: File? = null,
+    val updateError: String? = null,
+    val updateStatusMessage: String? = null,
+    val installedCertPrefix: String? = null
 )
 
 @HiltViewModel
@@ -79,10 +93,13 @@ class AppViewModel @Inject constructor(
     private val settingsStore: SettingsDataStore,
     private val cacheDao: ProjectCacheDao,
     private val uploadManager: ChunkedUploadManager,
+    private val appUpdater: AppUpdater,
     val hybridRouter: HybridTaskRouter,
     val voiceRecorder: VoiceCommandRecorder,
     val exportSaver: ExportSaver
 ) : ViewModel() {
+
+    private var pollingJob: Job? = null
 
     private val _state = MutableStateFlow(
         AppUiState(
@@ -111,6 +128,7 @@ class AppViewModel @Inject constructor(
                 _state.update { it.copy(onboardingSeen = seen) }
             }
         }
+        _state.update { it.copy(installedCertPrefix = appUpdater.getInstalledSigningSha256()?.take(16)) }
         if (tokenStore.isLoggedIn()) {
             wakeCloudBackend()
             refreshDashboard()
@@ -118,6 +136,13 @@ class AppViewModel @Inject constructor(
         } else {
             wakeCloudBackend()
         }
+    }
+
+    fun onAppResumed() {
+        if (!tokenStore.isLoggedIn()) return
+        wakeCloudBackend()
+        resumeOngoingJobsIfAny()
+        _state.value.activeProject?.id?.let { openProject(it) }
     }
 
     fun wakeCloudBackend() {
@@ -381,7 +406,7 @@ class AppViewModel @Inject constructor(
                     isBusy = true,
                     errorBanner = null,
                     uploadProgress = 0f,
-                    uploadStatusText = "Creating project...",
+                    uploadStatusText = "Preparing background upload...",
                     lastCommandText = instruction,
                     lastInputMode = inputMode,
                     lastInternetOptions = internetOptions,
@@ -397,59 +422,62 @@ class AppViewModel @Inject constructor(
                         brandProfileId = brandProfileId
                     )
                 )
-                var refMediaId: String? = null
-                items.forEachIndexed { idx, item ->
-                    _state.update { it.copy(uploadStatusText = "Uploading ${item.label} (${idx + 1}/${items.size})") }
-                    val uploaded = uploadManager.uploadMediaResumable(project.id, item.uri, item.mediaType) { frac ->
-                        val overall = (idx + frac) / items.size.coerceAtLeast(1)
-                        _state.update { it.copy(uploadProgress = overall) }
-                    }
-                    if (item.mediaType == "reference_video") {
-                        refMediaId = uploaded.id
+                val workId = UUID.randomUUID().toString()
+                val stagedDir = File(context.filesDir, "staged_uploads/$workId").apply { mkdirs() }
+                val stagedSpecs = withContext(Dispatchers.IO) {
+                    items.mapIndexed { idx, item ->
+                        val stagedFile = File(stagedDir, "media_${idx}_${System.currentTimeMillis()}")
+                        val copied = runCatching {
+                            context.contentResolver.openInputStream(item.uri)?.use { inp ->
+                                stagedFile.outputStream().use { out -> inp.copyTo(out, 256 * 1024) }
+                            }
+                            stagedFile.exists() && stagedFile.length() > 0
+                        }.getOrDefault(false)
+                        if (copied) {
+                            StagedMediaSpec(Uri.fromFile(stagedFile).toString(), item.mediaType, item.label, isTempCopy = true)
+                        } else {
+                            runCatching {
+                                context.contentResolver.takePersistableUriPermission(
+                                    item.uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
+                                )
+                            }
+                            StagedMediaSpec(item.uri.toString(), item.mediaType, item.label, isTempCopy = false)
+                        }
                     }
                 }
-                if (refMediaId != null) {
-                    _state.update { it.copy(uploadStatusText = "Analyzing reference video style...") }
-                    val refJob = api.analyzeReferenceVideo(refMediaId!!, "Project Reference", project.id)
-                    repeat(60) {
-                        val checked = api.getJob(refJob.id)
-                        if (checked.status == "completed" || checked.status == "failed") return@repeat
-                        delay(1000)
-                    }
-                }
-                val jobs = api.startAutonomousEdit(
-                    project.id,
-                    EditInstructionDto(
-                        instruction = instruction,
-                        inputMode = inputMode,
-                        targetPlatform = platform,
+                cacheDao.upsertPendingUploadJob(
+                    PendingUploadJobEntity(
+                        workId = workId,
+                        projectId = project.id,
+                        title = project.title,
+                        platform = platform,
                         aspectRatio = aspectRatio,
                         brandProfileId = brandProfileId,
+                        stagedMediaJson = UploadAndEditWorker.encodeSpecs(stagedSpecs),
+                        instruction = instruction,
+                        inputMode = inputMode,
                         multiClipCount = multiClipCount,
-                        internetSearchEnabled = internetOptions.autoSearchInternet,
-                        strictCc0Only = internetOptions.verifiedCopyrightFreeOnly,
-                        autoSelectMedia = internetOptions.autoSelectMedia,
-                        preserveOriginalVoice = internetOptions.preserveOriginalVoice,
-                        autoSyncMedia = internetOptions.autoSyncMedia,
+                        internetOptionsJson = UploadAndEditWorker.encodeInet(internetOptions),
                         audioPreference = audioPreference,
                         editingStyle = editingStyle,
-                        generateYoutubePackage = generateYoutubePackage
+                        generateYoutubePackage = generateYoutubePackage,
+                        status = "uploading",
+                        createdAtEpochMs = System.currentTimeMillis()
                     )
                 )
-                val firstJob = jobs.first()
-                JobMonitorWorker.enqueue(context, firstJob.id, project.id)
+                UploadAndEditWorker.enqueue(context, workId)
                 _state.update {
                     it.copy(
                         isBusy = false,
                         uploadProgress = null,
                         uploadStatusText = null,
-                        activeProject = project, voiceTranscriptDraft = "",
-                        activeJob = firstJob
+                        activeProject = project,
+                        voiceTranscriptDraft = ""
                     )
                 }
                 onStarted(project.id)
                 openProject(project.id)
-                pollJobUntilDone(firstJob.id, project.id)
+                watchProjectBackgroundJobs(project.id)
             }.onFailure { err ->
                 _state.update {
                     it.copy(
@@ -459,6 +487,26 @@ class AppViewModel @Inject constructor(
                         errorBanner = "Project failed: ${err.message}"
                     )
                 }
+            }
+        }
+    }
+
+    private fun watchProjectBackgroundJobs(projectId: String) {
+        pollingJob?.cancel()
+        pollingJob = viewModelScope.launch {
+            repeat(900) {
+                val jobs = runCatching { api.listJobs(projectId) }.getOrNull()
+                val active = jobs?.firstOrNull { it.status == "queued" || it.status == "running" }
+                val latest = jobs?.firstOrNull()
+                if (active != null) {
+                    _state.update { it.copy(activeJob = active) }
+                } else if (latest != null && (latest.status == "completed" || latest.status == "failed" || latest.status == "cancelled")) {
+                    _state.update { it.copy(activeJob = latest) }
+                    openProject(projectId)
+                    refreshDashboard()
+                    return@launch
+                }
+                delay(2000)
             }
         }
     }
@@ -497,7 +545,8 @@ class AppViewModel @Inject constructor(
                         autoSelectMedia = internetOptions.autoSelectMedia,
                         preserveOriginalVoice = internetOptions.preserveOriginalVoice,
                         autoSyncMedia = internetOptions.autoSyncMedia,
-                        audioPreference = audioPreference
+                        audioPreference = audioPreference,
+                        clientRequestId = UUID.randomUUID().toString()
                     )
                 )
                 val job = jobs.first()
@@ -537,10 +586,13 @@ class AppViewModel @Inject constructor(
     }
 
     private fun pollJobUntilDone(jobId: String, projectId: String) {
-        viewModelScope.launch {
+        pollingJob?.cancel()
+        pollingJob = viewModelScope.launch {
+            var backoff = 0
             while (true) {
                 val job = runCatching { api.getJob(jobId) }.getOrNull()
                 if (job != null) {
+                    backoff = 0
                     _state.update { it.copy(activeJob = job) }
                     cacheDao.upsertJob(
                         ActiveJobEntity(job.id, projectId, job.jobType, job.status, job.currentStage, job.progressPercent, job.stageMessage, System.currentTimeMillis())
@@ -564,8 +616,11 @@ class AppViewModel @Inject constructor(
                         }
                         break
                     }
+                    delay(1400)
+                } else {
+                    backoff = (backoff + 1).coerceAtMost(6)
+                    delay(2000L * backoff)
                 }
-                delay(1200)
             }
         }
     }
@@ -868,5 +923,90 @@ class AppViewModel @Inject constructor(
     fun clearLocalCache() {
         context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
         _state.update { it.copy(statusBanner = "Local temporary cache cleared.") }
+    }
+
+    fun saveThumbnailToGallery(thumbnailUrl: String, styleLabel: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching {
+                val cleanTag = styleLabel.replace(Regex("[^a-zA-Z0-9_-]"), "_")
+                val fname = "AVStudio_Thumb_${cleanTag}_${System.currentTimeMillis()}.jpg"
+                val f = exportSaver.downloadExportToCache(thumbnailUrl, fname)
+                exportSaver.saveToGallery(f, "image/jpeg", fname)
+            }.onSuccess {
+                _state.update { it.copy(isBusy = false, statusBanner = "Thumbnail saved to Gallery/Pictures/AV Studio") }
+            }.onFailure { err ->
+                _state.update { it.copy(isBusy = false, errorBanner = "Could not save thumbnail: ${err.message}") }
+            }
+        }
+    }
+
+    fun checkForUpdates() {
+        viewModelScope.launch {
+            _state.update { it.copy(updateError = null, updateStatusMessage = "Checking latest release...") }
+            runCatching { api.checkAppUpdate() }
+                .onSuccess { info ->
+                    val available = info.latestVersionCode > BuildConfig.VERSION_CODE
+                    _state.update {
+                        it.copy(
+                            updateInfo = info,
+                            updateStatusMessage = if (available) {
+                                "Update v${info.latestVersionName} available!"
+                            } else {
+                                "You are on the latest version (${BuildConfig.VERSION_NAME})."
+                            }
+                        )
+                    }
+                }
+                .onFailure { err ->
+                    _state.update { it.copy(updateStatusMessage = null, updateError = "Update check failed: ${err.message}") }
+                }
+        }
+    }
+
+    fun downloadUpdate() {
+        val info = _state.value.updateInfo ?: return
+        val url = if (BuildConfig.IS_LITE_VARIANT) info.liteApkDownloadUrl else info.apkDownloadUrl
+        viewModelScope.launch {
+            _state.update { it.copy(updateError = null, updateDownloadProgress = 0f, updateStatusMessage = "Downloading v${info.latestVersionName}...") }
+            runCatching {
+                appUpdater.downloadApk(url, info.expectedSigningSha256) { frac ->
+                    _state.update { it.copy(updateDownloadProgress = frac) }
+                }
+            }.onSuccess { (file, verification) ->
+                if (verification.compatible) {
+                    _state.update {
+                        it.copy(
+                            updateDownloadProgress = null,
+                            downloadedUpdateFile = file,
+                            updateError = null,
+                            updateStatusMessage = "Verified v${info.latestVersionName} APK ready to install without uninstalling."
+                        )
+                    }
+                } else {
+                    _state.update {
+                        it.copy(
+                            updateDownloadProgress = null,
+                            downloadedUpdateFile = null,
+                            updateError = verification.errorReason ?: "Signature verification failed.",
+                            updateStatusMessage = null
+                        )
+                    }
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        updateDownloadProgress = null,
+                        updateError = "Download failed: ${err.message}",
+                        updateStatusMessage = null
+                    )
+                }
+            }
+        }
+    }
+
+    fun buildInstallUpdateIntent(): android.content.Intent? {
+        val f = _state.value.downloadedUpdateFile ?: return null
+        return appUpdater.buildInstallIntent(f)
     }
 }

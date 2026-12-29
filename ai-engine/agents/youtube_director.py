@@ -33,8 +33,8 @@ def build_youtube_structure(
     channel_name = (brand_profile or {}).get("name") or ""
     low = intent.raw_instruction.lower()
 
-    # Build real chapters from scenes/transcripts when video >= 8s or YouTube mode
-    if youtube_mode or total_duration >= 10.0 or any(k in low for k in ("chapter", "youtube", "section")):
+    # Build real chapters from scenes/transcripts cleanly scaled to video length (skip chapter clutter on <11s clips)
+    if (youtube_mode and total_duration >= 11.0) or total_duration >= 14.0 or any(k in low for k in ("chapter", "section")):
         chapters.append({"start_seconds": 0.0, "title": "Opening Hook & Intro"})
         transcripts = [seg for m in media_analyses for seg in (m.get("transcript") or [])]
         scenes = [sc for m in media_analyses for sc in (m.get("scenes") or [])]
@@ -55,9 +55,10 @@ def build_youtube_structure(
         if total_duration >= 10.0:
             chapters.append({"start_seconds": round(max(1.0, total_duration - 3.5), 1), "title": "Conclusion & Outro"})
 
-    # Explicit / tasteful engagement elements (avoid over-cluttering short clips)
-    wants_subscribe = any(k in low for k in ("subscribe", "bell", "youtube engagement", "like button", "end screen", "end-screen"))
+    # Earned, duration-adapted engagement graphics (never obscure centered speaker or over-clutter short 9s videos)
+    wants_subscribe = any(k in low for k in ("subscribe", "bell", "youtube engagement", "like button", "end screen", "end-screen", "follow button", "outro"))
     wants_youtube_pkg = youtube_mode or getattr(intent, "editing_style", "") == "professional_youtube"
+    cta_pos = "bottom_right" if total_duration < 12.0 else "bottom_third"
 
     if wants_youtube_pkg and total_duration >= 6.0:
         if channel_name:
@@ -66,14 +67,14 @@ def build_youtube_structure(
                     graphic_kind="lower_third",
                     title=channel_name,
                     subtitle=(brand_profile or {}).get("tagline") or "Official Channel",
-                    start_seconds=0.6,
-                    end_seconds=min(3.4, max(1.6, total_duration * 0.3)),
-                    position="bottom_left",
+                    start_seconds=0.5,
+                    end_seconds=min(2.6 if total_duration < 12.0 else 3.4, max(1.4, total_duration * 0.28)),
+                    position="top_left" if total_duration < 12.0 else "bottom_left",
                     accent_color=accent,
                     animation="slide_left",
                 )
             )
-        if len(chapters) >= 2 and total_duration >= 12.0:
+        if len(chapters) >= 2 and total_duration >= 14.0:
             ch = chapters[1]
             graphics.append(
                 MotionGraphicOperation(
@@ -88,15 +89,16 @@ def build_youtube_structure(
                 )
             )
 
-    if (wants_subscribe or (wants_youtube_pkg and total_duration >= 9.0)) and not any(g.graphic_kind == "subscribe_cta" for g in graphics):
-        st = min(max(1.2, total_duration * 0.55), max(1.5, total_duration - 2.6))
+    if (wants_subscribe or (wants_youtube_pkg and total_duration >= 7.0)) and not any(g.graphic_kind in {"subscribe_cta", "bell_cta"} for g in graphics):
+        dur_pill = 2.4 if total_duration >= 8.0 else max(1.4, total_duration * 0.45)
+        st = round(min(max(0.8, total_duration * 0.55), max(0.8, total_duration - dur_pill - 0.2)), 2)
         graphics.append(
             MotionGraphicOperation(
-                graphic_kind="bell_cta" if "bell" in low else "subscribe_cta",
+                graphic_kind="bell_cta" if "bell" in low or wants_subscribe else "subscribe_cta",
                 title=channel_name or "Subscribe for More",
-                start_seconds=round(st, 2),
-                end_seconds=round(min(total_duration - 0.2, st + 2.4), 2),
-                position="bottom_third",
+                start_seconds=st,
+                end_seconds=round(min(total_duration - 0.15, st + dur_pill), 2),
+                position=cta_pos,
                 accent_color=accent,
                 animation="slide_up",
             )
@@ -116,8 +118,9 @@ def build_youtube_structure(
             )
         )
 
-    if ("end screen" in low or "end-screen" in low or (wants_youtube_pkg and total_duration >= 14.0)) and total_duration >= 5.0:
-        st = round(max(1.0, total_duration - 3.2), 2)
+    if "end screen" in low or "end-screen" in low or "outro" in low or (wants_youtube_pkg and total_duration >= 20.0):
+        span_end = 2.0 if total_duration < 12.0 else 3.2
+        st = round(max(0.8, total_duration - span_end), 2)
         graphics.append(
             MotionGraphicOperation(
                 graphic_kind="end_screen",

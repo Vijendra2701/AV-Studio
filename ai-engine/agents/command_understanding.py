@@ -56,6 +56,8 @@ class ParsedCommandIntent:
     remove_meme_at_seconds: float | None = None
     broll_requested: bool = False
     broll_keywords: list[str] = field(default_factory=list)
+    preserve_duration: bool = True
+    aspect_ratio_explicitly_requested: bool = False
     internet_search_enabled: bool = True
     strict_cc0_only: bool = True
     auto_select_media: bool = True
@@ -117,11 +119,31 @@ def detect_command_language(text: str) -> str:
 
 
 def _extract_duration_seconds(text: str) -> float | None:
+    # Strip input-description ("uploaded a 9-second video"), trim offsets ("remove first 2s"),
+    # and timed effect markers ("at 2 seconds", "at 5s") so they never shrink total video duration!
+    scrubbed = re.sub(
+        r"(?:uploaded|have|this|my|with)\s+(?:a\s+)?\d+(?:\.\d+)?\s*[-\s]?(?:second|seconds|sec|secs|s|minute|minutes|min|mins|सेकंड|मिनट)\s+(?:video|clip|footage|recording)",
+        " ",
+        text,
+        flags=re.IGNORECASE,
+    )
+    scrubbed = re.sub(
+        r"(?:remove|cut|trim|delete|skip|hata\s*do|hatao|nikal\s*do)\s+(?:the\s+)?(?:first|last|starting|ending|shuru\s*ke|pehla|pehle|aakhri|aakhiri)\s+\d+(?:\.\d+)?\s*[-\s]?(?:seconds|second|sec|secs|s|सेकंड)\b",
+        " ",
+        scrubbed,
+        flags=re.IGNORECASE,
+    )
+    scrubbed = re.sub(
+        r"\b(?:at|around|after|before|from|until|till)\s+\d+(?:\.\d+)?\s*[-\s]?(?:seconds|second|sec|secs|s)\b",
+        " ",
+        scrubbed,
+        flags=re.IGNORECASE,
+    )
     # English + Hinglish + Hindi digits/patterns: "30-second", "30 sec", "30 second ka", "1 minute", "45s"
-    m_min = re.search(r"(\d+(?:\.\d+)?)\s*(?:minute|min|minutes|mins|मिनट)\b", text, re.IGNORECASE)
+    m_min = re.search(r"(\d+(?:\.\d+)?)\s*(?:minute|min|minutes|mins|मिनट)\b", scrubbed, re.IGNORECASE)
     if m_min:
         return round(float(m_min.group(1)) * 60.0, 2)
-    m_sec = re.search(r"(\d+(?:\.\d+)?)\s*[-\s]?(?:second|seconds|sec|secs|s|सेकंड)\b", text, re.IGNORECASE)
+    m_sec = re.search(r"(\d+(?:\.\d+)?)\s*[-\s]?(?:second|seconds|sec|secs|s|सेकंड)\b", scrubbed, re.IGNORECASE)
     if m_sec:
         return round(float(m_sec.group(1)), 2)
     return None
@@ -187,31 +209,43 @@ class CommandUnderstandingAgent:
             audio_preference=audio_preference or "follow_command",
         )
 
-        # Platform & Aspect Ratio (with typo resilience)
-        if any(k in low for k in ("reel", "reell", "instagram reel", "insta reel", "shorts", "youtube short", "whatsapp status")):
+        # Platform & Aspect Ratio (preserve "original" unless aspect ratio or vertical/widescreen platform explicitly requested)
+        explicit_ar = re.search(r"\b(9:16|16:9|1:1|4:5|4:3|21:9)\b", low)
+        if explicit_ar:
+            intent.aspect_ratio = explicit_ar.group(1)
+            intent.aspect_ratio_explicitly_requested = True
+        elif any(k in low for k in ("reel", "reell", "instagram reel", "insta reel", "shorts", "youtube short", "whatsapp status", "vertical", "portrait")):
             if "short" in low:
                 intent.target_platform = intent.target_platform or "youtube_shorts"
             elif "whatsapp" in low:
                 intent.target_platform = intent.target_platform or "whatsapp_status"
             else:
                 intent.target_platform = intent.target_platform or "instagram_reel"
-            intent.aspect_ratio = intent.aspect_ratio or "9:16"
-        elif any(k in low for k in ("youtube", "yt video", "landscape", "podcast", "corporate")):
-            intent.target_platform = intent.target_platform or "youtube_video"
-            intent.aspect_ratio = intent.aspect_ratio or "16:9"
+            if intent.aspect_ratio in {None, "original"}:
+                intent.aspect_ratio = "9:16"
+            intent.aspect_ratio_explicitly_requested = True
         elif any(k in low for k in ("instagram feed", "4:5")):
             intent.target_platform = intent.target_platform or "instagram_feed"
-            intent.aspect_ratio = intent.aspect_ratio or "4:5"
+            intent.aspect_ratio = "4:5"
+            intent.aspect_ratio_explicitly_requested = True
         elif any(k in low for k in ("square", "1:1")):
-            intent.aspect_ratio = intent.aspect_ratio or "1:1"
-
-        explicit_ar = re.search(r"\b(9:16|16:9|1:1|4:5|4:3|21:9)\b", low)
-        if explicit_ar:
-            intent.aspect_ratio = explicit_ar.group(1)
+            intent.aspect_ratio = "1:1"
+            intent.aspect_ratio_explicitly_requested = True
+        elif any(k in low for k in ("landscape", "widescreen")):
+            intent.aspect_ratio = "16:9"
+            intent.aspect_ratio_explicitly_requested = True
+        elif any(k in low for k in ("youtube", "yt video", "podcast", "corporate")):
+            intent.target_platform = intent.target_platform or "youtube_video"
+            if intent.aspect_ratio is None:
+                intent.aspect_ratio = "16:9"
 
         # Duration & multi-clip
         intent.target_duration_seconds = _extract_duration_seconds(safe_text)
         intent.multi_clip_count = _extract_multi_clip_count(safe_text)
+        intent.preserve_duration = (
+            intent.target_duration_seconds is None
+            and (intent.multi_clip_count or 1) <= 1
+        )
 
         # Trimming specific start/end removals
         m_rm_first = re.search(
@@ -395,26 +429,63 @@ class CommandUnderstandingAgent:
             intent.voice_eq_preset = "soft_warm"
         if any(k in low for k in ("more energetic", "energetic voice")):
             intent.voice_eq_preset = "energetic_bright"
-        if any(k in low for k in ("background noise", "remove noise", "noise hata", "denoise audio")):
+        if any(k in low for k in ("intro", "outro")) and any(k in low for k in ("youtube", "add", "style", "opening", "closing")):
+            if not intent.intro_hook_text:
+                intent.intro_hook_text = "Welcome!"
+        if "thumbnail" in low:
+            intent.generate_youtube_package = True
+        if re.search(r"\b(?:background noise|remove noise|noise hata|denoise audio)\b", low):
             intent.noise_reduction = True
-        if any(k in low for k in ("wind noise", "wind reduction", "remove wind")):
+        if re.search(r"\b(?:remove|reduce|clean|fix|hata)\b.{0,22}\bwind\b|\bwind\s+(?:noise|reduction)\b", low):
             intent.wind_reduction = True
-        if any(k in low for k in ("hum", "humming", "buzz")):
+        if re.search(r"\b(?:hum|humming|buzz|buzzing|electrical\s+noise)\b", low):
             intent.hum_removal = True
-        if any(k in low for k in ("isolate voice", "voice isolation")):
+        if re.search(r"\b(?:isolate\s+voice|voice\s+isolation)\b", low):
             intent.voice_isolation = True
-        if any(k in low for k in ("remove echo", "echo")):
+        if re.search(r"\b(?:remove|reduce|fix)\s+echo\b|\becho\s+reduction\b", low):
             intent.echo_reduction = True
 
-        # Video enhancements & editing ops
-        if any(k in low for k in ("remove silence", "silence hata", "cut pauses", "long pauses", "unnecessary pauses")):
-            intent.remove_silence = True
-        if any(k in low for k in ("filler", "um", "uh", "ah", "mistakes")):
-            intent.filler_removal_requested = True
-            intent.remove_silence = True
-        if any(k in low for k in ("repeated sentence", "repeated scene", "duplicate scene")):
-            intent.repeat_removal_requested = True
-            intent.remove_repeats = True
+        # Video enhancements & editing ops (strict word boundaries — never truncate unintentionally!)
+        explicit_no_cut = any(
+            k in low
+            for k in (
+                "without cutting",
+                "without trimming",
+                "do not cut",
+                "don't cut",
+                "keep complete",
+                "keep the complete",
+                "keep original duration",
+                "keep full video",
+                "without shortening",
+                "only change my voice",
+                "change only my voice",
+                "keep everything else same",
+                "keep everything else the same",
+            )
+        )
+        if explicit_no_cut:
+            intent.preserve_duration = True
+            intent.target_duration_seconds = None
+            intent.remove_silence = False
+            intent.filler_removal_requested = False
+            intent.repeat_removal_requested = False
+            intent.remove_first_seconds = None
+            intent.remove_last_seconds = None
+        else:
+            if re.search(r"\b(?:remove|cut|trim|hatao?|delete)\b.{0,25}\b(?:silence|pauses|dead air)\b|\bsilence hata\b", low):
+                intent.remove_silence = True
+                intent.preserve_duration = False
+            if re.search(r"\b(?:remove|cut|clean|trim|delete|hatao?)\b.{0,30}\b(?:filler(?:\s+words?)?|ums?|uhs?|ahs?|hesitations?|mistakes?)\b|\bremove\s+filler\b", low):
+                intent.filler_removal_requested = True
+                intent.preserve_duration = False
+            if re.search(r"\b(?:remove|cut|delete)\b.{0,25}\b(?:repeated\s+sentences?|repeated\s+scenes?|duplicate\s+scenes?)\b", low):
+                intent.repeat_removal_requested = True
+                intent.remove_repeats = True
+                intent.preserve_duration = False
+            if intent.remove_first_seconds or intent.remove_last_seconds or intent.shorten_intro_seconds:
+                intent.preserve_duration = False
+
         if any(k in low for k in ("black border", "remove border", "black bars")):
             intent.remove_black_borders = True
         if any(k in low for k in ("retention", "engaging", "interesting", "hook", "pattern interrupt")):
@@ -431,16 +502,18 @@ class CommandUnderstandingAgent:
             intent.flip_vertical = True
         if "60 fps" in low or "60fps" in low or "smooth frame" in low:
             intent.frame_interpolate_fps = 60.0
-        if any(k in low for k in ("stabilize", "stabilise", "shaky", "shake")):
+        if re.search(r"\b(?:stabilize|stabilise|deshake|remove\s+shake|fix\s+shak[ey])\b", low):
             intent.stabilize = True
         if any(k in low for k in ("background blur", "blur background", "portrait blur")):
             intent.background_blur = True
-        if "reverse" in low:
+        if re.search(r"\breverse\s+(?:video|clip|playback)\b|\bplay\s+in\s+reverse\b", low):
             intent.reverse_playback = True
         if any(k in low for k in ("slow motion", "slow-mo", "slomo")):
             intent.speed_multiplier = 0.5
+            intent.preserve_duration = False
         elif any(k in low for k in ("fast motion", "timelapse", "speed up")):
             intent.speed_multiplier = 1.5
+            intent.preserve_duration = False
         if any(k in low for k in ("reference", "similar style", "same pacing")):
             intent.use_reference_style = True
         if any(k in low for k in ("brand", "logo", "brand colors", "brand colours")):

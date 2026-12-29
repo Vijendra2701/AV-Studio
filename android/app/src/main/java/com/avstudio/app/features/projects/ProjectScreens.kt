@@ -52,8 +52,8 @@ fun NewProjectScreen(
 ) {
     val context = LocalContext.current
     var title by remember { mutableStateOf("") }
-    var platform by remember { mutableStateOf("instagram_reel") }
-    var aspectRatio by remember { mutableStateOf("9:16") }
+    var platform by remember { mutableStateOf("youtube_video") }
+    var aspectRatio by remember { mutableStateOf("original") }
     var editingStyle by remember { mutableStateOf("auto_ai_director") }
     var generateYoutubePkg by remember { mutableStateOf(false) }
     var showAllStylesDialog by remember { mutableStateOf(false) }
@@ -189,7 +189,6 @@ fun NewProjectScreen(
                         onClick = {
                             platform = k
                             if (k == "youtube_video") {
-                                aspectRatio = "16:9"
                                 if (editingStyle == "auto_ai_director") editingStyle = "professional_youtube"
                                 generateYoutubePkg = true
                             }

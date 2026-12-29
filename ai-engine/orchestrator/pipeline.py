@@ -39,6 +39,7 @@ from av_backend.database.models import (
     ReferenceStyleProfile,
     SourceMedia,
     YouTubeContentPackage,
+    YouTubeThumbnailVariant,
     new_uuid,
 )
 from av_backend.schemas.editing_plan import (
@@ -540,6 +541,7 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
 
         assert render_out is not None and qa_result is not None
         fatal_codes = {
+            "unexpected_duration_truncation",
             "missing_requested_music",
             "inaudible_requested_music",
             "missing_requested_sfx",
@@ -632,6 +634,7 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
                     chapters=current_plan.chapters,
                     transcript_segments=transcript_segments,
                     brand_profile=brand_dict,
+                    media_analyses=[m["analysis_json"] for m in media_dicts if m.get("analysis_json")],
                     ffmpeg_bin=settings.ffmpeg_path,
                 )
                 yt_thumb_key: str | None = thumb_key
@@ -640,26 +643,42 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
                     yt_thumb_key, _, _ = storage.store_verified_file(
                         Path(cand_yt_thumb), user_id, "yt_thumbnails", "yt_thumbnail.jpg", version_id
                     )
-                db.add(
-                    YouTubeContentPackage(
-                        project_id=project.id,
-                        user_id=user_id,
-                        version_id=version.id,
-                        titles_json=yt_pkg["titles"],
-                        description=yt_pkg["description"],
-                        seo_keywords_json=yt_pkg["seo_keywords"],
-                        hashtags_json=yt_pkg["hashtags"],
-                        chapters_json=yt_pkg["chapters"],
-                        summary=yt_pkg["summary"],
-                        transcript_text=yt_pkg["transcript_text"],
-                        pinned_comment=yt_pkg["pinned_comment"],
-                        thumbnail_text=yt_pkg["thumbnail_text"],
-                        thumbnail_suggestions_json=yt_pkg["thumbnail_suggestions"],
-                        thumbnail_storage_key=yt_thumb_key,
-                        shorts_suggestions_json=yt_pkg["shorts_suggestions"],
-                        social_captions_json=yt_pkg["social_captions"],
-                    )
+                pkg_row = YouTubeContentPackage(
+                    project_id=project.id,
+                    user_id=user_id,
+                    version_id=version.id,
+                    titles_json=yt_pkg["titles"],
+                    description=yt_pkg["description"],
+                    seo_keywords_json=yt_pkg["seo_keywords"],
+                    hashtags_json=yt_pkg["hashtags"],
+                    chapters_json=yt_pkg["chapters"],
+                    summary=yt_pkg["summary"],
+                    transcript_text=yt_pkg["transcript_text"],
+                    pinned_comment=yt_pkg["pinned_comment"],
+                    thumbnail_text=yt_pkg["thumbnail_text"],
+                    thumbnail_suggestions_json=yt_pkg["thumbnail_suggestions"],
+                    thumbnail_storage_key=yt_thumb_key,
+                    shorts_suggestions_json=yt_pkg["shorts_suggestions"],
+                    social_captions_json=yt_pkg["social_captions"],
                 )
+                db.add(pkg_row)
+                await db.flush()
+                for v_idx, tv in enumerate(yt_pkg.get("thumbnail_variants") or []):
+                    vp = Path(tv["path"])
+                    if vp.is_file():
+                        vkey, _, _ = storage.store_verified_file(
+                            vp, user_id, "yt_thumbnails", f"variant_{v_idx}_{tv['style']}.jpg", version_id
+                        )
+                        db.add(
+                            YouTubeThumbnailVariant(
+                                package_id=pkg_row.id,
+                                project_id=project.id,
+                                user_id=user_id,
+                                style=tv["style"],
+                                label=tv["label"],
+                                storage_key=vkey,
+                            )
+                        )
             except Exception as yt_exc:
                 logger.warning("YouTube Content Package generation skipped: %s", yt_exc)
 

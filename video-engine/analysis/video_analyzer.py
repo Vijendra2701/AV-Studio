@@ -64,6 +64,26 @@ def _hamming_distance(h1: int, h2: int) -> int:
     return (h1 ^ h2).bit_count()
 
 
+def _is_duplicate_scene(
+    rep_hash: int | None,
+    avg_bright: float,
+    scene_colors: list[str],
+    seen_sigs: list[tuple[int, float, str]],
+) -> bool:
+    """Detect repeated scenes while guarding against flat uniform-color frames hashing identically to 0."""
+    if rep_hash is None:
+        return False
+    primary_color = scene_colors[0] if scene_colors else ""
+    matched = any(
+        _hamming_distance(rep_hash, ph) <= 5
+        and abs(avg_bright - pb) < 15.0
+        and (rep_hash != 0 or primary_color == pcol)
+        for ph, pb, pcol in seen_sigs
+    )
+    seen_sigs.append((rep_hash, avg_bright, primary_color))
+    return matched
+
+
 def _laplacian_variance(gray: np.ndarray) -> float:
     g = gray.astype(np.float32)
     if g.shape[0] < 3 or g.shape[1] < 3:
@@ -203,7 +223,7 @@ def _analyze_with_ffmpeg_numpy(
     )
 
     scenes_out: list[SceneInsight] = []
-    seen_hashes: list[int] = []
+    seen_sigs: list[tuple[int, float, str]] = []
     all_colors: list[str] = []
 
     for idx, (start_s, end_s) in enumerate(scene_ranges):
@@ -235,10 +255,7 @@ def _analyze_with_ffmpeg_numpy(
         is_dark = avg_bright < 52.0
         is_blurry = avg_sharp < 35.0
         is_shaky = avg_motion > 28.0
-        is_dup = False
-        if rep_hash is not None:
-            is_dup = any(_hamming_distance(rep_hash, ph) <= 5 for ph in seen_hashes)
-            seen_hashes.append(rep_hash)
+        is_dup = _is_duplicate_scene(rep_hash, avg_bright, scene_colors, seen_sigs)
 
         score = 0.55
         if not is_blurry:
@@ -326,7 +343,7 @@ def _analyze_with_cv2(
 
     cap = cv2.VideoCapture(str(file_path))
     scenes_out: list[SceneInsight] = []
-    seen_hashes: list[int] = []
+    seen_sigs: list[tuple[int, float, str]] = []
     all_colors: list[str] = []
     face_y_positions: list[float] = []
 
@@ -383,10 +400,7 @@ def _analyze_with_cv2(
             is_dark = avg_bright < 52.0
             is_blurry = avg_sharp < 45.0
             is_shaky = avg_motion > 28.0
-            is_dup = False
-            if rep_hash is not None:
-                is_dup = any(_hamming_distance(rep_hash, prev_h) <= 5 for prev_h in seen_hashes)
-                seen_hashes.append(rep_hash)
+            is_dup = _is_duplicate_scene(rep_hash, avg_bright, scene_colors, seen_sigs)
 
             score = 0.45
             if has_face:

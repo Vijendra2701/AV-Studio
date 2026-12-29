@@ -29,7 +29,10 @@ fun SettingsScreen(
     onDeleteVoiceProfile: (String) -> Unit,
     onClearCache: () -> Unit,
     onLogout: () -> Unit,
-    onDeleteAccount: () -> Unit
+    onDeleteAccount: () -> Unit,
+    onCheckUpdates: () -> Unit,
+    onDownloadUpdate: () -> Unit,
+    onInstallUpdate: () -> Unit
 ) {
     var serverInput by remember(state.backendBaseUrl) { mutableStateOf(state.backendBaseUrl) }
     var voiceName by remember { mutableStateOf("") }
@@ -151,6 +154,67 @@ fun SettingsScreen(
                             colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
                             modifier = Modifier.fillMaxWidth()
                         ) { Text("Delete Account & All Data") }
+                    }
+                }
+            }
+
+            item {
+                ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                    Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("Application Updates", style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Current Version: v${BuildConfig.VERSION_NAME} (code ${BuildConfig.VERSION_CODE})",
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                        state.installedCertPrefix?.let { fp ->
+                            Text(
+                                "Signing Identity: $fp...",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = VioletAccent
+                            )
+                        }
+                        Button(
+                            onClick = onCheckUpdates,
+                            enabled = state.updateDownloadProgress == null,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Icon(Icons.Default.SystemUpdate, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Check for Updates")
+                        }
+                        state.updateStatusMessage?.let { msg ->
+                            Text(msg, style = MaterialTheme.typography.bodySmall, color = VioletAccent)
+                        }
+                        state.updateError?.let { err ->
+                            Text(err, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                            if (state.updateInfo != null) {
+                                OutlinedButton(onClick = onDownloadUpdate) { Text("Retry Download") }
+                            }
+                        }
+                        state.updateDownloadProgress?.let { prog ->
+                            LinearProgressIndicator(progress = { prog }, modifier = Modifier.fillMaxWidth())
+                            Text("Downloading update: ${(prog * 100).toInt()}%", style = MaterialTheme.typography.labelSmall)
+                        }
+                        val upd = state.updateInfo
+                        if (upd != null) {
+                            Text("Latest Version: v${upd.latestVersionName} (code ${upd.latestVersionCode})", style = MaterialTheme.typography.labelLarge)
+                            if (upd.releaseNotes.isNotBlank()) {
+                                Text(upd.releaseNotes.take(280), style = MaterialTheme.typography.bodySmall)
+                            }
+                            if (state.downloadedUpdateFile != null) {
+                                Button(onClick = onInstallUpdate, modifier = Modifier.fillMaxWidth()) {
+                                    Icon(Icons.Default.InstallMobile, null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Install Verified Update v${upd.latestVersionName}")
+                                }
+                            } else if (upd.latestVersionCode > BuildConfig.VERSION_CODE && state.updateDownloadProgress == null) {
+                                OutlinedButton(onClick = onDownloadUpdate, modifier = Modifier.fillMaxWidth()) {
+                                    Icon(Icons.Default.Download, null)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Download Update v${upd.latestVersionName}")
+                                }
+                            }
+                        }
                     }
                 }
             }

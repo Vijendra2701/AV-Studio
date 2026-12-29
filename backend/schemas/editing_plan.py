@@ -447,6 +447,8 @@ class EditingPlanSchema(BaseModel):
     editing_style: str = Field(default="auto_ai_director")
     target_platform: str = Field(default="instagram_reel")
     target_duration_seconds: float | None = Field(default=None, ge=1.0, le=3600.0)
+    expected_duration_seconds: float | None = Field(default=None, ge=0.2, le=3600.0)
+    preserve_duration: bool = True
     aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5", "4:3", "21:9", "original", "custom"] = "9:16"
     resolution: ResolutionSpec = Field(default_factory=lambda: ResolutionSpec(width=1080, height=1920, label="1080p"))
     preserve_original_media: bool = True

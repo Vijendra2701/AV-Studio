@@ -149,7 +149,15 @@ data class EditInstructionDto(
     @SerialName("auto_sync_media") val autoSyncMedia: Boolean = true,
     @SerialName("audio_preference") val audioPreference: String? = null,
     @SerialName("editing_style") val editingStyle: String? = null,
-    @SerialName("generate_youtube_package") val generateYoutubePackage: Boolean = false
+    @SerialName("generate_youtube_package") val generateYoutubePackage: Boolean = false,
+    @SerialName("client_request_id") val clientRequestId: String? = null
+)
+
+@Serializable
+data class ThumbnailVariantDto(
+    val style: String,
+    val label: String,
+    val url: String
 )
 
 @Serializable
@@ -168,6 +176,7 @@ data class YouTubeContentPackageDto(
     @SerialName("thumbnail_text") val thumbnailText: String = "",
     @SerialName("thumbnail_suggestions") val thumbnailSuggestions: List<String> = emptyList(),
     @SerialName("thumbnail_url") val thumbnailUrl: String? = null,
+    @SerialName("thumbnail_variants") val thumbnailVariants: List<ThumbnailVariantDto> = emptyList(),
     @SerialName("shorts_suggestions") val shortsSuggestions: List<JsonObject> = emptyList(),
     @SerialName("social_captions") val socialCaptions: Map<String, String> = emptyMap(),
     @SerialName("created_at") val createdAt: String = ""
@@ -409,4 +418,15 @@ data class SystemCapabilitiesDto(
     @SerialName("h265_supported") val h265Supported: Boolean = false,
     @SerialName("editing_styles_count") val editingStylesCount: Int = 30,
     @SerialName("youtube_assistant_enabled") val youtubeAssistantEnabled: Boolean = true
+)
+
+@Serializable
+data class AppUpdateInfoDto(
+    @SerialName("latest_version_name") val latestVersionName: String,
+    @SerialName("latest_version_code") val latestVersionCode: Int,
+    @SerialName("release_notes") val releaseNotes: String = "",
+    @SerialName("apk_download_url") val apkDownloadUrl: String,
+    @SerialName("lite_apk_download_url") val liteApkDownloadUrl: String,
+    @SerialName("expected_signing_sha256") val expectedSigningSha256: String,
+    @SerialName("release_page_url") val releasePageUrl: String
 )

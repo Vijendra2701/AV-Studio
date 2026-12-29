@@ -96,8 +96,10 @@ def direct_creative_plan(
     platform = intent.target_platform or prefs.get("preferred_platform") or (
         "youtube_video" if style_profile.enable_youtube_structure else "instagram_reel"
     )
-    default_ar = "9:16" if platform in {"instagram_reel", "youtube_shorts", "whatsapp_status"} else (
-        "4:5" if platform == "instagram_feed" else style_profile.aspect_ratio
+    default_ar = "original" if not getattr(intent, "aspect_ratio_explicitly_requested", False) and not intent.aspect_ratio else (
+        "9:16" if platform in {"instagram_reel", "youtube_shorts", "whatsapp_status"} else (
+            "4:5" if platform == "instagram_feed" else style_profile.aspect_ratio
+        )
     )
     aspect_ratio = intent.aspect_ratio or ref.get("aspect_ratio") or prefs.get("preferred_aspect_ratio") or default_ar
 
@@ -142,7 +144,7 @@ def direct_creative_plan(
         music_volume=music_volume,
         subtitle_style=sub_style,
         use_subtitles=intent.subtitles_requested or style_profile.default_subtitles or bool(prefs.get("always_subtitles", False)),
-        smart_reframe=has_faces or aspect_ratio in {"9:16", "4:5", "1:1"},
+        smart_reframe=(has_faces or aspect_ratio in {"9:16", "4:5", "1:1"}) and aspect_ratio != "original",
         stabilize=intent.stabilize or has_shaky,
         low_light_boost=has_dark,
         denoise_video=has_blur or has_dark,

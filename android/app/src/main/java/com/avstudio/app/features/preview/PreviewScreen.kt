@@ -1,6 +1,7 @@
 package com.avstudio.app.features.preview
 
 import androidx.annotation.OptIn
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -40,6 +41,7 @@ fun PreviewScreen(
     onCompareVersions: (String, String) -> Unit,
     onDeleteVersion: (String) -> Unit,
     onRefreshYouTubeAssistant: () -> Unit,
+    onDownloadThumbnail: (String, String) -> Unit,
     onExport: () -> Unit
 ) {
     val context = LocalContext.current
@@ -227,13 +229,46 @@ fun PreviewScreen(
                         if (yt == null) {
                             Text("Tap Generate for SEO titles, chapter timestamps, hashtags, description & thumbnail.", style = MaterialTheme.typography.bodySmall)
                         } else {
-                            if (!yt.thumbnailUrl.isNullOrBlank()) {
+                            if (yt.thumbnailVariants.isNotEmpty()) {
+                                Text("Generated Thumbnail Variations (Tap Save)", style = MaterialTheme.typography.labelLarge)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                ) {
+                                    yt.thumbnailVariants.forEach { tv ->
+                                        OutlinedCard(modifier = Modifier.width(210.dp), shape = RoundedCornerShape(12.dp)) {
+                                            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                AsyncImage(
+                                                    model = tv.url,
+                                                    contentDescription = tv.label,
+                                                    modifier = Modifier.fillMaxWidth().height(115.dp),
+                                                    contentScale = ContentScale.Crop
+                                                )
+                                                Text(tv.label, style = MaterialTheme.typography.labelMedium)
+                                                OutlinedButton(
+                                                    onClick = { onDownloadThumbnail(tv.url, tv.style) },
+                                                    modifier = Modifier.fillMaxWidth()
+                                                ) {
+                                                    Icon(Icons.Default.Download, null, modifier = Modifier.size(16.dp))
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text("Save")
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            } else if (!yt.thumbnailUrl.isNullOrBlank()) {
                                 AsyncImage(
                                     model = yt.thumbnailUrl,
                                     contentDescription = "Generated YouTube Thumbnail",
                                     modifier = Modifier.fillMaxWidth().height(160.dp),
                                     contentScale = ContentScale.Crop
                                 )
+                                OutlinedButton(onClick = { onDownloadThumbnail(yt.thumbnailUrl!!, "youtube") }) {
+                                    Icon(Icons.Default.Download, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Save Thumbnail to Gallery")
+                                }
                             }
                             if (yt.titles.isNotEmpty()) {
                                 Text("Suggested Title: ${yt.titles.first()}", style = MaterialTheme.typography.titleSmall)

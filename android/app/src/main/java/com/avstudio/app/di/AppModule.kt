@@ -28,7 +28,7 @@ object AppModule {
             context,
             AvStudioDatabase::class.java,
             "av_studio_local.db"
-        ).fallbackToDestructiveMigration().build()
+        ).addMigrations(AvStudioDatabase.MIGRATION_1_2).build()
     }
 
     @Provides

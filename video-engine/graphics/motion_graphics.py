@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import math
 from pathlib import Path
+from typing import Any
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw, ImageEnhance, ImageFont
 
 from av_backend.schemas.editing_plan import MotionGraphicOperation
 
@@ -37,6 +38,56 @@ def _hex_rgba(hex_color: str | None, alpha: int = 235) -> tuple[int, int, int, i
 def _load_font(size: int, bold: bool = True):
     path = _find_font(bold=bold)
     return ImageFont.truetype(path, size) if path else ImageFont.load_default()
+
+
+def render_subscribe_phase_png(
+    op: MotionGraphicOperation,
+    frame_w: int,
+    frame_h: int,
+    out_path: Path,
+    phase: int = 1,
+) -> tuple[Path, str, str]:
+    """
+    Render vector-drawn animated Subscribe -> Subscribed + Ringing Bell + Pointer Click state frames.
+    Phase 1: Vibrant Subscribe button + mouse pointer approaching click target.
+    Phase 2: Subscribed checkmark pill + gold ringing bell + click burst ring.
+    """
+    base_dim = min(frame_w, frame_h)
+    sub_sz = max(18, int(base_dim * 0.028))
+    f_sub = _load_font(sub_sz, bold=True)
+    accent = _hex_rgba(op.accent_color, 255)
+    dark_bg = (14, 14, 22, 238)
+    margin = max(20, int(base_dim * 0.04))
+
+    w, h = min(frame_w - 40, max(360, int(frame_w * 0.56))), max(92, int(sub_sz * 3.1))
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([(0, 0), (w - 1, h - 1)], radius=h // 2, fill=dark_bg, outline=accent, width=3)
+
+    btn_r = int(w * 0.44)
+    if phase == 1:
+        d.rounded_rectangle([(14, 14), (btn_r, h - 14)], radius=(h - 28) // 2, fill=(220, 38, 38, 255))
+        d.text((28, h // 2 - sub_sz // 2 - 2), "SUBSCRIBE", font=f_sub, fill=(255, 255, 255, 255))
+        # Vector pointer cursor bottom-right of button
+        cx, cy = btn_r - 12, h - 22
+        d.polygon([(cx, cy - 18), (cx, cy + 4), (cx + 7, cy - 1), (cx + 16, cy + 6), (cx + 20, cy + 1), (cx + 11, cy - 6), (cx + 19, cy - 9)], fill=(255, 255, 255, 255), outline=(0, 0, 0, 255))
+    else:
+        d.rounded_rectangle([(14, 14), (btn_r, h - 14)], radius=(h - 28) // 2, fill=(48, 48, 64, 255), outline=(74, 222, 128, 255), width=2)
+        d.text((26, h // 2 - sub_sz // 2 - 2), "SUBSCRIBED", font=f_sub, fill=(228, 228, 231, 255))
+        # Vector gold bell icon & ringing arcs
+        bx, by = btn_r - 28, h // 2
+        d.ellipse([(bx - 12, by - 12), (bx + 12, by + 10)], fill=(250, 204, 21, 255))
+        d.rectangle([(bx - 15, by + 6), (bx + 15, by + 11)], fill=(250, 204, 21, 255))
+        d.ellipse([(bx - 4, by + 10), (bx + 4, by + 16)], fill=(250, 204, 21, 255))
+        d.arc([(bx - 21, by - 18), (bx + 21, by + 16)], start=200, end=250, fill=(255, 255, 255, 230), width=3)
+        d.arc([(bx - 21, by - 18), (bx + 21, by + 16)], start=290, end=340, fill=(255, 255, 255, 230), width=3)
+
+    d.text((int(w * 0.48), h // 2 - sub_sz // 2 - 2), (op.title or "Join Channel")[:22], font=f_sub, fill=(228, 228, 231, 255))
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, format="PNG")
+    x_pos = f"W-w-{margin}" if op.position in {"bottom_right", "top_right"} else "(W-w)/2"
+    y_pos = f"H-h-{margin}" if op.position == "bottom_right" else f"H-h-{int(frame_h * 0.12)}"
+    return out_path, x_pos, y_pos
 
 
 def render_motion_graphic_png(
@@ -200,12 +251,13 @@ def render_motion_graphic_png(
 def create_branded_thumbnail(base_frame_jpg: Path, out_path: Path, headline: str, accent_hex: str = "#7C3AED") -> Path:
     """Overlay crisp high-contrast YouTube thumbnail text banner onto an extracted video keyframe."""
     with Image.open(base_frame_jpg).convert("RGBA") as base:
+        base = ImageEnhance.Contrast(base).enhance(1.12)
+        base = ImageEnhance.Color(base).enhance(1.15)
         w, h = base.size
         overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         d = ImageDraw.Draw(overlay)
-        # Bottom gradient readability band
         band_top = int(h * 0.62)
-        d.rectangle([(0, band_top), (w, h)], fill=(10, 10, 16, 195))
+        d.rectangle([(0, band_top), (w, h)], fill=(10, 10, 16, 200))
         accent = _hex_rgba(accent_hex, 255)
         d.rectangle([(0, band_top), (w, band_top + 6)], fill=accent)
         fsz = max(32, int(min(w, h) * 0.085))
@@ -216,3 +268,58 @@ def create_branded_thumbnail(base_frame_jpg: Path, out_path: Path, headline: str
         out_path.parent.mkdir(parents=True, exist_ok=True)
         merged.save(out_path, format="JPEG", quality=92)
     return out_path
+
+
+def create_thumbnail_variations(
+    base_frame_jpg: Path,
+    out_dir: Path,
+    headline: str,
+    subtitle: str = "",
+    accent_hex: str = "#7C3AED",
+) -> list[dict[str, Any]]:
+    """Generate 3 distinct real thumbnail styles (Professional YouTube, Minimal, Cinematic) from the best frame."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    accent = _hex_rgba(accent_hex, 255)
+    txt = (headline or "HIGHLIGHTS")[:34].upper()
+    sub = (subtitle or "")[:40]
+    variants: list[dict[str, Any]] = []
+
+    # 1. Professional YouTube Thumbnail (bold contrast, brand bar, readable bottom banner)
+    pro_path = create_branded_thumbnail(base_frame_jpg, out_dir / "thumb_pro_youtube.jpg", headline, accent_hex)
+    variants.append({"style": "professional_youtube", "label": "Professional YouTube", "path": pro_path})
+
+    # 2. Minimal Clean Thumbnail (subtle dark gradient, clean sans badge, airy frame)
+    with Image.open(base_frame_jpg).convert("RGBA") as base:
+        w, h = base.size
+        ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(ov)
+        pad_x = int(w * 0.05)
+        pad_y = int(h * 0.72)
+        d.rounded_rectangle([(pad_x, pad_y), (min(w - pad_x, pad_x + int(w * 0.62)), h - int(h * 0.06))], radius=16, fill=(14, 14, 20, 185), outline=accent, width=3)
+        fsz = max(24, int(min(w, h) * 0.062))
+        d.text((pad_x + 20, pad_y + 16), txt[:26], font=_load_font(fsz, True), fill=(255, 255, 255, 255))
+        if sub:
+            d.text((pad_x + 20, pad_y + 16 + fsz + 8), sub, font=_load_font(max(16, int(fsz * 0.6)), False), fill=(212, 212, 216, 255))
+        min_path = out_dir / "thumb_minimal.jpg"
+        Image.alpha_composite(base, ov).convert("RGB").save(min_path, format="JPEG", quality=92)
+        variants.append({"style": "minimal", "label": "Minimal Studio", "path": min_path})
+
+    # 3. Cinematic Thumbnail (warm dramatic contrast + top/bottom cinema framing + centered title)
+    with Image.open(base_frame_jpg).convert("RGBA") as base:
+        graded = ImageEnhance.Contrast(base).enhance(1.22)
+        graded = ImageEnhance.Color(graded).enhance(1.10)
+        w, h = graded.size
+        ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(ov)
+        bar_h = int(h * 0.11)
+        d.rectangle([(0, 0), (w, bar_h)], fill=(8, 8, 12, 240))
+        d.rectangle([(0, h - bar_h - int(h * 0.12)), (w, h)], fill=(8, 8, 12, 225))
+        fsz = max(28, int(min(w, h) * 0.075))
+        f_cen = _load_font(fsz, True)
+        tw = d.textlength(txt[:28], font=f_cen)
+        d.text((max(20, int((w - tw) / 2)), h - bar_h - int(h * 0.09)), txt[:28], font=f_cen, fill=(250, 204, 21, 255))
+        cin_path = out_dir / "thumb_cinematic.jpg"
+        Image.alpha_composite(graded, ov).convert("RGB").save(cin_path, format="JPEG", quality=92)
+        variants.append({"style": "cinematic", "label": "Cinematic Look", "path": cin_path})
+
+    return variants

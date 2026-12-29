@@ -44,6 +44,9 @@ interface AvStudioApi {
     @GET("api/v1/system/capabilities")
     suspend fun getCapabilities(): SystemCapabilitiesDto
 
+    @GET("api/v1/system/app-update")
+    suspend fun checkAppUpdate(): AppUpdateInfoDto
+
     // Media
     @POST("api/v1/media/upload/init")
     suspend fun initChunkedUpload(@Body body: InitUploadDto): UploadSessionDto

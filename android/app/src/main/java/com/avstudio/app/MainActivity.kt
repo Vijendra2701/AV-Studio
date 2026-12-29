@@ -1,11 +1,24 @@
 package com.avstudio.app
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -23,18 +36,64 @@ import com.avstudio.app.features.preview.PreviewScreen
 import com.avstudio.app.features.projects.NewProjectScreen
 import com.avstudio.app.features.projects.ProjectHistoryScreen
 import com.avstudio.app.features.settings.SettingsScreen
+import com.avstudio.app.services.JobMonitorWorker
 import com.avstudio.core.ui.AvStudioTheme
 import dagger.hilt.android.AndroidEntryPoint
 
 @AndroidEntryPoint
 class MainActivity : ComponentActivity() {
+    private val pendingNotifProjectId = mutableStateOf<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        pendingNotifProjectId.value = intent.getStringExtra(JobMonitorWorker.EXTRA_OPEN_PROJECT_ID)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        pendingNotifProjectId.value = intent?.getStringExtra(JobMonitorWorker.EXTRA_OPEN_PROJECT_ID)
         setContent {
             val vm: AppViewModel = hiltViewModel()
             val state by vm.state.collectAsState()
             val runningJobs by vm.runningJobsFromDb.collectAsState()
             val nav = rememberNavController()
+            val lifecycleOwner = LocalLifecycleOwner.current
+            val notifTarget by pendingNotifProjectId
+
+            val notifPermLauncher = rememberLauncherForActivityResult(
+                ActivityResultContracts.RequestPermission()
+            ) { }
+
+            LaunchedEffect(state.isLoggedIn) {
+                if (state.isLoggedIn && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    val granted = ContextCompat.checkSelfPermission(
+                        this@MainActivity, Manifest.permission.POST_NOTIFICATIONS
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (!granted) {
+                        notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+            }
+
+            DisposableEffect(lifecycleOwner) {
+                val obs = LifecycleEventObserver { _, event ->
+                    if (event == Lifecycle.Event.ON_RESUME) {
+                        vm.onAppResumed()
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(obs)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+            }
+
+            LaunchedEffect(notifTarget, state.isLoggedIn) {
+                val pid = notifTarget
+                if (!pid.isNullOrBlank() && state.isLoggedIn) {
+                    pendingNotifProjectId.value = null
+                    vm.openProject(pid)
+                    nav.navigate("chat")
+                }
+            }
 
             AvStudioTheme(themeMode = state.themeMode) {
                 NavHost(navController = nav, startDestination = "splash") {
@@ -151,6 +210,7 @@ class MainActivity : ComponentActivity() {
                             onCompareVersions = { va, vb -> vm.compareVersions(va, vb) },
                             onDeleteVersion = { vid -> vm.deleteVersion(vid) },
                             onRefreshYouTubeAssistant = { vm.fetchYouTubeAssistant() },
+                            onDownloadThumbnail = { url, style -> vm.saveThumbnailToGallery(url, style) },
                             onExport = { nav.navigate("export") }
                         )
                     }
@@ -205,6 +265,11 @@ class MainActivity : ComponentActivity() {
                                 vm.deleteAccount {
                                     nav.navigate("auth") { popUpTo(0) { inclusive = true } }
                                 }
+                            },
+                            onCheckUpdates = { vm.checkForUpdates() },
+                            onDownloadUpdate = { vm.downloadUpdate() },
+                            onInstallUpdate = {
+                                vm.buildInstallUpdateIntent()?.let { startActivity(it) }
                             }
                         )
                     }

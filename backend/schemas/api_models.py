@@ -83,6 +83,13 @@ class EditInstructionRequest(BaseModel):
     audio_preference: str | None = None
     editing_style: str | None = None
     generate_youtube_package: bool = False
+    client_request_id: str | None = Field(default=None, max_length=64)
+
+
+class ThumbnailVariantResponse(BaseModel):
+    style: str
+    label: str
+    url: str
 
 
 class YouTubeContentPackageResponse(BaseModel):
@@ -100,6 +107,7 @@ class YouTubeContentPackageResponse(BaseModel):
     thumbnail_text: str = ""
     thumbnail_suggestions: list[str] = Field(default_factory=list)
     thumbnail_url: str | None = None
+    thumbnail_variants: list[ThumbnailVariantResponse] = Field(default_factory=list)
     shorts_suggestions: list[dict[str, Any]] = Field(default_factory=list)
     social_captions: dict[str, str] = Field(default_factory=dict)
     created_at: datetime
@@ -301,3 +309,13 @@ class AIGeneratedAssetResponse(BaseModel):
 class PreferenceUpdateRequest(BaseModel):
     is_enabled: bool | None = None
     value_json: dict[str, Any] | None = None
+
+
+class AppUpdateInfoResponse(BaseModel):
+    latest_version_name: str
+    latest_version_code: int
+    release_notes: str = ""
+    apk_download_url: str
+    lite_apk_download_url: str
+    expected_signing_sha256: str
+    release_page_url: str

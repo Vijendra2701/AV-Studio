@@ -41,12 +41,17 @@ class ExportSaver @Inject constructor(
     suspend fun saveToGallery(localFile: File, mimeType: String, displayName: String): Uri = withContext(Dispatchers.IO) {
         val resolver = context.contentResolver
         val isAudio = mimeType.startsWith("audio/")
-        val collection = if (isAudio) {
-            MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        } else {
-            MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+        val isImage = mimeType.startsWith("image/")
+        val collection = when {
+            isAudio -> MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            isImage -> MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            else -> MediaStore.Video.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
         }
-        val relPath = if (isAudio) Environment.DIRECTORY_MUSIC + "/AV Studio" else Environment.DIRECTORY_MOVIES + "/AV Studio"
+        val relPath = when {
+            isAudio -> Environment.DIRECTORY_MUSIC + "/AV Studio"
+            isImage -> Environment.DIRECTORY_PICTURES + "/AV Studio"
+            else -> Environment.DIRECTORY_MOVIES + "/AV Studio"
+        }
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
             put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
