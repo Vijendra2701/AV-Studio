@@ -98,10 +98,18 @@ fun HomeScreen(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
                                 Spacer(Modifier.width(10.dp))
-                                Text("Continue Processing Job", style = MaterialTheme.typography.titleMedium, color = VioletAccent)
+                                Text(
+                                    if (active.jobType == "upload") "Stage 1 • Uploading Video" else "Stage 2 • Editing Video",
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = VioletAccent
+                                )
                             }
                             Spacer(Modifier.height(6.dp))
-                            Text("${active.stage}: ${active.message}", style = MaterialTheme.typography.bodyMedium)
+                            Text(active.message, style = MaterialTheme.typography.bodyMedium)
+                            active.progressPercent?.let { pct ->
+                                Spacer(Modifier.height(6.dp))
+                                LinearProgressIndicator(progress = { (pct / 100.0).toFloat().coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+                            }
                         }
                     }
                 }

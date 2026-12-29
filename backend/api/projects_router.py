@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from collections import Counter
 from pathlib import Path
 import shutil
@@ -58,6 +59,7 @@ from av_backend.workers.job_runner import job_coordinator
 from av_video.subtitles.subtitle_builder import SubtitleSegment
 
 router = APIRouter(prefix="/api/v1/projects", tags=["Projects"])
+logger = logging.getLogger(__name__)
 
 
 def _to_project_response(p: Project) -> ProjectResponse:
@@ -256,7 +258,39 @@ async def start_autonomous_edit(
     if payload.aspect_ratio:
         proj.aspect_ratio = payload.aspect_ratio
 
-    # Idempotent submission check: prevent duplicate concurrent jobs on mobile retries/reconnects
+    # Idempotent submission check: prevent duplicate concurrent or completed jobs on mobile retries/reconnects
+    if payload.client_request_id:
+        recent_jobs = (
+            await db.scalars(
+                select(ProcessingJob)
+                .where(
+                    ProcessingJob.project_id == proj.id,
+                    ProcessingJob.user_id == user.id,
+                    ProcessingJob.status.in_(["queued", "running", "completed"]),
+                )
+                .order_by(ProcessingJob.created_at.desc())
+                .limit(30)
+            )
+        ).all()
+        matching_req = [
+            j for j in recent_jobs
+            if (j.payload_json or {}).get("client_request_id") == payload.client_request_id
+        ]
+        if matching_req:
+            logger.info(
+                "edit_submit_idempotent_hit project=%s client_request_id=%s job_id=%s status=%s",
+                proj.id, payload.client_request_id, matching_req[0].id, matching_req[0].status,
+            )
+            return [
+                ProcessingJobResponse(
+                    id=j.id, project_id=j.project_id, job_type=j.job_type, status=j.status,
+                    current_stage=j.current_stage, progress_percent=j.progress_percent, stage_message=j.stage_message,
+                    result_json=j.result_json, error_message=j.error_message, retry_count=j.retry_count,
+                    created_at=j.created_at, updated_at=j.updated_at, completed_at=j.completed_at,
+                )
+                for j in matching_req
+            ]
+
     active_jobs = (
         await db.scalars(
             select(ProcessingJob)
@@ -269,20 +303,9 @@ async def start_autonomous_edit(
         )
     ).all()
     if active_jobs:
-        if payload.client_request_id:
-            matching_req = [j for j in active_jobs if (j.payload_json or {}).get("client_request_id") == payload.client_request_id]
-            if matching_req:
-                return [
-                    ProcessingJobResponse(
-                        id=j.id, project_id=j.project_id, job_type=j.job_type, status=j.status,
-                        current_stage=j.current_stage, progress_percent=j.progress_percent, stage_message=j.stage_message,
-                        result_json=j.result_json, error_message=j.error_message, retry_count=j.retry_count,
-                        created_at=j.created_at, updated_at=j.updated_at, completed_at=j.completed_at,
-                    )
-                    for j in matching_req
-                ]
         same_active = [j for j in active_jobs if (j.payload_json or {}).get("instruction") == payload.instruction]
         if same_active:
+            logger.info("edit_submit_active_dedup project=%s job_id=%s", proj.id, same_active[0].id)
             return [
                 ProcessingJobResponse(
                     id=j.id, project_id=j.project_id, job_type=j.job_type, status=j.status,
@@ -345,6 +368,10 @@ async def start_autonomous_edit(
     await db.commit()
     for j in jobs_created:
         await db.refresh(j)
+        logger.info(
+            "edit_job_created project=%s job_id=%s client_request_id=%s",
+            proj.id, j.id, payload.client_request_id,
+        )
         await job_coordinator.enqueue(j.id)
 
     return [

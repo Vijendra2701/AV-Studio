@@ -58,11 +58,21 @@ def reset_engine_cache() -> None:
 
 async def init_db() -> None:
     """Create schema tables if not already migrated (safe fallback for dev/tests)."""
+    import sqlalchemy as sa
     import av_backend.database.models  # noqa: F401
 
     engine = get_engine()
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+
+        def _ensure_additive_columns(sync_conn) -> None:
+            insp = sa.inspect(sync_conn)
+            if insp.has_table("upload_sessions"):
+                cols = {c["name"] for c in insp.get_columns("upload_sessions")}
+                if "source_media_id" not in cols:
+                    sync_conn.execute(sa.text("ALTER TABLE upload_sessions ADD COLUMN source_media_id VARCHAR(36)"))
+
+        await conn.run_sync(_ensure_additive_columns)
 
 
 async def get_db() -> AsyncIterator[AsyncSession]:

@@ -37,6 +37,7 @@ class InitUploadRequest(BaseModel):
     total_size_bytes: int = Field(gt=0)
     chunk_size_bytes: int = Field(default=1024 * 1024, ge=65536, le=16 * 1024 * 1024)
     expected_sha256: str | None = Field(default=None, min_length=64, max_length=64)
+    upload_id: str | None = Field(default=None, max_length=64)
 
 
 class UploadSessionResponse(BaseModel):
@@ -45,6 +46,8 @@ class UploadSessionResponse(BaseModel):
     received_bytes: int
     total_size_bytes: int
     received_chunks: list[int]
+    source_media_id: str | None = None
+    media: SourceMediaResponse | None = None
 
 
 class SourceMediaResponse(BaseModel):

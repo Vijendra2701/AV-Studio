@@ -28,7 +28,10 @@ object AppModule {
             context,
             AvStudioDatabase::class.java,
             "av_studio_local.db"
-        ).addMigrations(AvStudioDatabase.MIGRATION_1_2).build()
+        ).addMigrations(
+            AvStudioDatabase.MIGRATION_1_2,
+            AvStudioDatabase.MIGRATION_2_3
+        ).build()
     }
 
     @Provides

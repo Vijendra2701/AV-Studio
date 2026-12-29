@@ -127,11 +127,11 @@ async def check_app_update() -> AppUpdateInfoResponse:
         return cached
 
     fallback = AppUpdateInfoResponse(
-        latest_version_name="1.0.6",
-        latest_version_code=7,
-        release_notes="Duration preservation fix, AI Director enhancements, background WorkManager multitasking, and in-app updater.",
-        apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.6/AV-Studio.apk",
-        lite_apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.6/AV-Studio-Lite.apk",
+        latest_version_name="1.0.7",
+        latest_version_code=8,
+        release_notes="Fixes repeated upload loop with strict at-most-once upload state machine, lost-confirmation recovery, and two-stage upload/edit progress.",
+        apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.7/AV-Studio.apk",
+        lite_apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.7/AV-Studio-Lite.apk",
         expected_signing_sha256=EXPECTED_RELEASE_CERT_SHA256,
         release_page_url="https://github.com/Vijendra2701/AV-Studio/releases/latest",
     )

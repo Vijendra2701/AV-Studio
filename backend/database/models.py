@@ -195,6 +195,7 @@ class UploadSession(Base):
     received_bytes: Mapped[int] = mapped_column(BigInteger, default=0, nullable=False)
     received_chunks_json: Mapped[list[int]] = mapped_column(JSON, default=list, nullable=False)
     expected_sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    source_media_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     temp_path: Mapped[str] = mapped_column(String(512), nullable=False)
     status: Mapped[str] = mapped_column(String(32), default="active", nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)

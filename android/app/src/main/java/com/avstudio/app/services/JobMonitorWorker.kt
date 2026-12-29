@@ -12,6 +12,9 @@ import androidx.hilt.work.HiltWorker
 import androidx.work.*
 import com.avstudio.app.AvStudioApplication
 import com.avstudio.app.MainActivity
+import com.avstudio.app.data.ProcessingPipelineState
+import com.avstudio.app.data.ProcessingStateMachine
+import com.avstudio.app.data.UploadDiagnostics
 import com.avstudio.app.data.local.ActiveJobEntity
 import com.avstudio.app.data.local.ProjectCacheDao
 import com.avstudio.core.network.AvStudioApi
@@ -20,6 +23,10 @@ import dagger.assisted.AssistedInject
 import kotlinx.coroutines.delay
 import kotlin.math.abs
 
+/**
+ * Stage-2 Worker: Strictly polls job status for already-submitted editing jobs.
+ * Never performs uploads and never creates duplicate editing jobs.
+ */
 @HiltWorker
 class JobMonitorWorker @AssistedInject constructor(
     @Assisted private val context: Context,
@@ -31,9 +38,11 @@ class JobMonitorWorker @AssistedInject constructor(
     override suspend fun doWork(): Result {
         val jobId = inputData.getString(KEY_JOB_ID) ?: return Result.failure()
         val projectId = inputData.getString(KEY_PROJECT_ID) ?: ""
-        setForeground(createProgressForegroundInfo(context, projectId, "Your video is being edited.\nProgress: 5%", 5))
-        return monitorJobLoop(context, api, dao, jobId, projectId, { isStopped }) { info ->
-            setForeground(info)
+        runCatching {
+            setForeground(createProgressForegroundInfo(context, projectId, "Queued for AI editing...", 5))
+        }
+        return monitorJobLoop(context, api, dao, jobId, projectId, id.toString(), runAttemptCount, { isStopped }) { info ->
+            runCatching { setForeground(info) }
         }
     }
 
@@ -42,6 +51,7 @@ class JobMonitorWorker @AssistedInject constructor(
         const val KEY_PROJECT_ID = "project_id"
         const val EXTRA_OPEN_PROJECT_ID = "open_project_id"
         const val NOTIF_ID = 4102
+        const val MAX_MONITOR_RETRIES = 3
 
         fun buildProjectPendingIntent(context: Context, projectId: String): PendingIntent {
             val intent = Intent(context, MainActivity::class.java).apply {
@@ -59,15 +69,12 @@ class JobMonitorWorker @AssistedInject constructor(
         }
 
         fun formatStageText(stage: String, stageMessage: String, pct: Int): String {
-            val pctSuffix = if (pct in 0..100) "\nProgress: $pct%" else ""
-            return when (stage) {
-                "rendering", "checking_quality", "self_correcting" ->
-                    "Rendering your video.$pctSuffix"
-                "analyzing_media", "understanding_instructions", "creating_plan",
-                "searching_internet", "checking_licences", "downloading_assets",
-                "generating_assets", "editing_video" ->
-                    "Your video is being edited.$pctSuffix"
-                else -> if (stageMessage.isNotBlank()) "$stageMessage$pctSuffix" else "Your video is being edited.$pctSuffix"
+            val mapped = ProcessingStateMachine.mapServerStageToState("running", stage)
+            val text = ProcessingStateMachine.formatStageText(mapped, stage, editPercent = pct.takeIf { it in 0..100 })
+            return if (mapped == ProcessingPipelineState.RENDERING && pct in 0..100) {
+                "Rendering video — $pct%"
+            } else {
+                text
             }
         }
 
@@ -102,7 +109,7 @@ class JobMonitorWorker @AssistedInject constructor(
             val nm = context.getSystemService(NotificationManager::class.java) ?: return
             val title = "AV Studio"
             val text = if (success) {
-                "Your video is ready. Tap to preview and download."
+                "Your edited video is ready. Tap to preview and download."
             } else {
                 "Editing failed. Tap to view details or retry."
             }
@@ -125,17 +132,25 @@ class JobMonitorWorker @AssistedInject constructor(
             dao: ProjectCacheDao,
             jobId: String,
             projectId: String,
+            workerId: String = "",
+            attemptCount: Int = 0,
             stoppedCheck: () -> Boolean,
             updateForeground: suspend (ForegroundInfo) -> Unit
         ): ListenableWorker.Result {
             var transientFailures = 0
             repeat(900) {
-                if (stoppedCheck()) return ListenableWorker.Result.retry()
+                if (stoppedCheck()) {
+                    return if (attemptCount < MAX_MONITOR_RETRIES) ListenableWorker.Result.retry() else ListenableWorker.Result.success()
+                }
                 val res = runCatching { api.getJob(jobId) }
                 val job = res.getOrNull()
                 if (job != null) {
                     transientFailures = 0
                     val resolvedPid = job.projectId ?: projectId
+                    val mappedState = ProcessingStateMachine.mapServerStageToState(job.status, job.currentStage)
+                    val pct = job.progressPercent?.toInt() ?: -1
+                    val msg = ProcessingStateMachine.formatStageText(mappedState, job.currentStage, editPercent = pct.takeIf { it in 0..100 })
+
                     dao.upsertJob(
                         ActiveJobEntity(
                             jobId = job.id,
@@ -144,20 +159,49 @@ class JobMonitorWorker @AssistedInject constructor(
                             status = job.status,
                             stage = job.currentStage,
                             progressPercent = job.progressPercent,
-                            message = job.stageMessage,
+                            message = msg,
                             updatedAtEpochMs = System.currentTimeMillis()
                         )
                     )
-                    val pct = job.progressPercent?.toInt() ?: -1
-                    val msg = formatStageText(job.currentStage, job.stageMessage, pct)
-                    runCatching { updateForeground(createProgressForegroundInfo(context, resolvedPid, msg, pct)) }
+
+                    val pending = dao.getLatestPendingUploadForProject(resolvedPid)
+                    if (pending != null) {
+                        val cur = ProcessingStateMachine.parse(pending.state)
+                        val next = ProcessingStateMachine.transition(cur, mappedState, "server_poll_${job.currentStage}")
+                        dao.updatePendingUploadDetails(
+                            workId = pending.workId,
+                            status = job.status,
+                            state = next.name,
+                            confirmedMediaIdsJson = pending.confirmedMediaIdsJson,
+                            editingJobId = job.id,
+                            retryCount = pending.retryCount,
+                            errorMessage = job.errorMessage,
+                            canRetryEditOnly = true
+                        )
+                    }
+
+                    updateForeground(createProgressForegroundInfo(context, resolvedPid, msg, pct))
 
                     when (job.status) {
                         "completed" -> {
+                            UploadDiagnostics.log(
+                                event = "edit_job_completed",
+                                projectId = resolvedPid,
+                                workerId = workerId,
+                                editingJobId = job.id,
+                                stateChange = "VALIDATING->COMPLETED"
+                            )
                             postTerminalNotification(context, resolvedPid, success = true)
                             return ListenableWorker.Result.success()
                         }
                         "failed" -> {
+                            UploadDiagnostics.log(
+                                event = "edit_job_failed",
+                                projectId = resolvedPid,
+                                workerId = workerId,
+                                editingJobId = job.id,
+                                failureReason = job.errorMessage ?: "Server editing failed"
+                            )
                             postTerminalNotification(context, resolvedPid, success = false, detail = job.errorMessage)
                             return ListenableWorker.Result.failure()
                         }
@@ -165,16 +209,19 @@ class JobMonitorWorker @AssistedInject constructor(
                     }
                     delay(1800)
                 } else {
-                    // Network dropped/app backgrounded: wait with bounded exponential backoff, never falsely fail!
+                    val err = res.exceptionOrNull()
+                    if (err != null && ProcessingStateMachine.isPermanentFailure(err)) {
+                        return ListenableWorker.Result.failure()
+                    }
                     transientFailures++
                     val waitMs = (2000L * transientFailures.coerceAtMost(8))
-                    if (transientFailures >= 20) {
-                        return ListenableWorker.Result.retry()
+                    if (transientFailures >= 15) {
+                        return if (attemptCount < MAX_MONITOR_RETRIES) ListenableWorker.Result.retry() else ListenableWorker.Result.failure()
                     }
                     delay(waitMs)
                 }
             }
-            return ListenableWorker.Result.retry()
+            return if (attemptCount < MAX_MONITOR_RETRIES) ListenableWorker.Result.retry() else ListenableWorker.Result.failure()
         }
 
         fun enqueue(context: Context, jobId: String, projectId: String) {

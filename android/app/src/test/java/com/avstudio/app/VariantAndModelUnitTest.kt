@@ -1,14 +1,25 @@
 package com.avstudio.app
 
+import com.avstudio.app.data.ChunkedUploadManager
+import com.avstudio.app.data.ProcessingPipelineState
+import com.avstudio.app.data.ProcessingStateMachine
+import com.avstudio.app.data.UploadFatalException
 import com.avstudio.app.data.local.AvStudioDatabase
 import com.avstudio.app.services.JobMonitorWorker
 import com.avstudio.core.model.AppUpdateInfoDto
 import com.avstudio.core.model.EditInstructionDto
 import com.avstudio.core.model.ExportRequestDto
+import com.avstudio.core.model.InitUploadDto
 import com.avstudio.core.model.ProjectDto
 import com.avstudio.core.model.ThumbnailVariantDto
+import com.avstudio.core.model.UploadSessionDto
 import com.avstudio.core.model.VersionCompareDto
 import com.avstudio.core.model.YouTubeContentPackageDto
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
+import retrofit2.HttpException
+import retrofit2.Response
+import java.io.IOException
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -104,18 +115,57 @@ class VariantAndModelUnitTest {
         )
         assertEquals(2, cmp.versionB)
 
-        // Background notification labels & update DTO + non-destructive migration
-        assertTrue(JobMonitorWorker.formatStageText("editing_video", "Editing", 45).contains("Progress: 45%"))
-        assertTrue(JobMonitorWorker.formatStageText("rendering", "Rendering", 85).contains("Rendering your video."))
+        // Two-stage notification/progress labels & non-destructive migrations
+        assertEquals("Rendering video — 85%", JobMonitorWorker.formatStageText("rendering", "Rendering", 85))
+        assertEquals("Analysing video...", JobMonitorWorker.formatStageText("analyzing_media", "Analysing", 15))
+        assertEquals("Validating final video...", JobMonitorWorker.formatStageText("checking_quality", "QA", 90))
         assertNotNull(AvStudioDatabase.MIGRATION_1_2)
+        assertNotNull(AvStudioDatabase.MIGRATION_2_3)
+
         val upd = AppUpdateInfoDto(
-            latestVersionName = "1.0.6",
-            latestVersionCode = 7,
-            apkDownloadUrl = "https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.6/AV-Studio.apk",
-            liteApkDownloadUrl = "https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.6/AV-Studio-Lite.apk",
+            latestVersionName = "1.0.7",
+            latestVersionCode = 8,
+            apkDownloadUrl = "https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.7/AV-Studio.apk",
+            liteApkDownloadUrl = "https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.7/AV-Studio-Lite.apk",
             expectedSigningSha256 = "58c450aa",
             releasePageUrl = "https://github.com/Vijendra2701/AV-Studio/releases/latest"
         )
-        assertEquals(7, upd.latestVersionCode)
+        assertEquals(8, upd.latestVersionCode)
+    }
+
+    @Test
+    fun `upload state machine blocks backward transitions and preserves file extensions`() {
+        // Verify strict forward progression and backward upload lock
+        assertTrue(ProcessingStateMachine.canTransition(ProcessingPipelineState.PREPARING, ProcessingPipelineState.UPLOADING))
+        assertTrue(ProcessingStateMachine.canTransition(ProcessingPipelineState.UPLOADING, ProcessingPipelineState.CONFIRMING_UPLOAD))
+        assertTrue(ProcessingStateMachine.canTransition(ProcessingPipelineState.CONFIRMING_UPLOAD, ProcessingPipelineState.UPLOADED))
+        assertFalse(ProcessingStateMachine.canTransition(ProcessingPipelineState.UPLOADED, ProcessingPipelineState.UPLOADING))
+        assertFalse(ProcessingStateMachine.canTransition(ProcessingPipelineState.EDITING, ProcessingPipelineState.UPLOADING))
+        assertFalse(ProcessingStateMachine.canTransition(ProcessingPipelineState.RENDERING, ProcessingPipelineState.CONFIRMING_UPLOAD))
+        assertFalse(ProcessingStateMachine.canTransition(ProcessingPipelineState.COMPLETED, ProcessingPipelineState.UPLOADING))
+        assertTrue(ProcessingStateMachine.canTransition(ProcessingPipelineState.COMPLETED, ProcessingPipelineState.QUEUED))
+
+        // Transition helper refuses invalid backward transition
+        val stuck = ProcessingStateMachine.transition(ProcessingPipelineState.RENDERING, ProcessingPipelineState.UPLOADING, "test")
+        assertEquals(ProcessingPipelineState.RENDERING, stuck)
+
+        // Extension preservation for extensionless staged URIs
+        assertEquals("media_0_17669.mp4", ChunkedUploadManager.ensureFilenameExtension("media_0_17669", "video/mp4", "video"))
+        assertEquals("clip.mov", ChunkedUploadManager.ensureFilenameExtension("clip.mov", "video/quicktime", "video"))
+        assertEquals("frame_1.jpg", ChunkedUploadManager.ensureFilenameExtension("frame_1", "image/jpeg", "image"))
+        assertEquals("song.mp3", ChunkedUploadManager.ensureFilenameExtension("song.mp3", "audio/mpeg", "audio"))
+
+        // Recoverable vs Permanent error classification
+        val err400 = HttpException(Response.error<String>(400, "{\"detail\":\"bad\"}".toResponseBody("application/json".toMediaType())))
+        val err503 = HttpException(Response.error<String>(503, "busy".toResponseBody("text/plain".toMediaType())))
+        assertTrue(ProcessingStateMachine.isPermanentFailure(err400))
+        assertTrue(ProcessingStateMachine.isPermanentFailure(UploadFatalException("fatal")))
+        assertFalse(ProcessingStateMachine.isPermanentFailure(err503))
+        assertFalse(ProcessingStateMachine.isPermanentFailure(IOException("timeout")))
+
+        val initReq = InitUploadDto(projectId = "p1", mediaType = "video", filename = "clip.mp4", mimeType = "video/mp4", totalSizeBytes = 1024L, uploadId = "u1")
+        assertEquals("u1", initReq.uploadId)
+        val sess = UploadSessionDto(uploadId = "u1", status = "completed", receivedBytes = 1024L, totalSizeBytes = 1024L, sourceMediaId = "m1")
+        assertEquals("m1", sess.sourceMediaId)
     }
 }

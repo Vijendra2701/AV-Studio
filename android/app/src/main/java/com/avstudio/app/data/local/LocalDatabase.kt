@@ -37,7 +37,13 @@ data class UploadCheckpointEntity(
     val totalBytes: Long,
     val uploadId: String?,
     val sha256: String?,
-    val completed: Boolean
+    val completed: Boolean,
+    val mediaId: String? = null,
+    val lastUploadedChunk: Int = 0,
+    val totalChunks: Int = 0,
+    val state: String = "PREPARING",
+    val attemptCount: Int = 0,
+    val updatedAtEpochMs: Long = 0L
 )
 
 @Entity(tableName = "pending_upload_jobs")
@@ -57,7 +63,14 @@ data class PendingUploadJobEntity(
     val editingStyle: String?,
     val generateYoutubePackage: Boolean,
     val status: String,
-    val createdAtEpochMs: Long
+    val createdAtEpochMs: Long,
+    val state: String = "PREPARING",
+    val confirmedMediaIdsJson: String = "{}",
+    val editingJobId: String? = null,
+    val retryCount: Int = 0,
+    val errorMessage: String? = null,
+    val canRetryEditOnly: Boolean = false,
+    val updatedAtEpochMs: Long = 0L
 )
 
 @Dao
@@ -80,6 +93,12 @@ interface ProjectCacheDao {
     @Query("SELECT * FROM upload_checkpoints WHERE projectId = :projectId AND completed = 0")
     suspend fun getPendingUploads(projectId: String): List<UploadCheckpointEntity>
 
+    @Query("SELECT * FROM upload_checkpoints WHERE projectId = :projectId AND sha256 = :sha256 AND mediaType = :mediaType ORDER BY updatedAtEpochMs DESC LIMIT 1")
+    suspend fun getCheckpointBySha(projectId: String, sha256: String, mediaType: String): UploadCheckpointEntity?
+
+    @Query("SELECT * FROM upload_checkpoints WHERE projectId = :projectId AND completed = 1")
+    suspend fun getCompletedUploadsForProject(projectId: String): List<UploadCheckpointEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertUploadCheckpoint(item: UploadCheckpointEntity)
 
@@ -98,14 +117,37 @@ interface ProjectCacheDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPendingUploadJob(job: PendingUploadJobEntity)
 
+    @Query("SELECT * FROM pending_upload_jobs WHERE projectId = :projectId ORDER BY createdAtEpochMs DESC LIMIT 1")
+    fun observePendingUploadForProject(projectId: String): Flow<PendingUploadJobEntity?>
+
     @Query("SELECT * FROM pending_upload_jobs WHERE workId = :workId LIMIT 1")
     suspend fun getPendingUploadJob(workId: String): PendingUploadJobEntity?
 
-    @Query("SELECT * FROM pending_upload_jobs WHERE status IN ('uploading', 'queued') ORDER BY createdAtEpochMs DESC")
+    @Query("SELECT * FROM pending_upload_jobs WHERE projectId = :projectId ORDER BY createdAtEpochMs DESC LIMIT 1")
+    suspend fun getLatestPendingUploadForProject(projectId: String): PendingUploadJobEntity?
+
+    @Query("SELECT * FROM pending_upload_jobs WHERE state NOT IN ('COMPLETED', 'CANCELLED') ORDER BY createdAtEpochMs DESC")
     suspend fun listActivePendingUploadJobs(): List<PendingUploadJobEntity>
 
-    @Query("UPDATE pending_upload_jobs SET status = :status WHERE workId = :workId")
-    suspend fun updatePendingUploadStatus(workId: String, status: String)
+    @Query("UPDATE pending_upload_jobs SET status = :status, state = :state, updatedAtEpochMs = :updatedAt WHERE workId = :workId")
+    suspend fun updatePendingUploadStatus(workId: String, status: String, state: String = status.uppercase(), updatedAt: Long = System.currentTimeMillis())
+
+    @Query(
+        "UPDATE pending_upload_jobs SET status = :status, state = :state, confirmedMediaIdsJson = :confirmedMediaIdsJson, " +
+            "editingJobId = :editingJobId, retryCount = :retryCount, errorMessage = :errorMessage, " +
+            "canRetryEditOnly = :canRetryEditOnly, updatedAtEpochMs = :updatedAt WHERE workId = :workId"
+    )
+    suspend fun updatePendingUploadDetails(
+        workId: String,
+        status: String,
+        state: String,
+        confirmedMediaIdsJson: String,
+        editingJobId: String?,
+        retryCount: Int,
+        errorMessage: String?,
+        canRetryEditOnly: Boolean,
+        updatedAt: Long = System.currentTimeMillis()
+    )
 }
 
 @Database(
@@ -115,7 +157,7 @@ interface ProjectCacheDao {
         UploadCheckpointEntity::class,
         PendingUploadJobEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class AvStudioDatabase : RoomDatabase() {
@@ -146,6 +188,25 @@ abstract class AvStudioDatabase : RoomDatabase() {
                     )
                     """.trimIndent()
                 )
+            }
+        }
+
+        val MIGRATION_2_3 = object : androidx.room.migration.Migration(2, 3) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `upload_checkpoints` ADD COLUMN `mediaId` TEXT")
+                db.execSQL("ALTER TABLE `upload_checkpoints` ADD COLUMN `lastUploadedChunk` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `upload_checkpoints` ADD COLUMN `totalChunks` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `upload_checkpoints` ADD COLUMN `state` TEXT NOT NULL DEFAULT 'PREPARING'")
+                db.execSQL("ALTER TABLE `upload_checkpoints` ADD COLUMN `attemptCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `upload_checkpoints` ADD COLUMN `updatedAtEpochMs` INTEGER NOT NULL DEFAULT 0")
+
+                db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `state` TEXT NOT NULL DEFAULT 'PREPARING'")
+                db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `confirmedMediaIdsJson` TEXT NOT NULL DEFAULT '{}'")
+                db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `editingJobId` TEXT")
+                db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `retryCount` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `errorMessage` TEXT")
+                db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `canRetryEditOnly` INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `updatedAtEpochMs` INTEGER NOT NULL DEFAULT 0")
             }
         }
     }

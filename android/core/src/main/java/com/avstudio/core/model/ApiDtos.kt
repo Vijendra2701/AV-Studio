@@ -102,7 +102,8 @@ data class InitUploadDto(
     @SerialName("mime_type") val mimeType: String,
     @SerialName("total_size_bytes") val totalSizeBytes: Long,
     @SerialName("chunk_size_bytes") val chunkSizeBytes: Int = 1048576,
-    @SerialName("expected_sha256") val expectedSha256: String? = null
+    @SerialName("expected_sha256") val expectedSha256: String? = null,
+    @SerialName("upload_id") val uploadId: String? = null
 )
 
 @Serializable
@@ -111,7 +112,9 @@ data class UploadSessionDto(
     val status: String,
     @SerialName("received_bytes") val receivedBytes: Long,
     @SerialName("total_size_bytes") val totalSizeBytes: Long,
-    @SerialName("received_chunks") val receivedChunks: List<Int> = emptyList()
+    @SerialName("received_chunks") val receivedChunks: List<Int> = emptyList(),
+    @SerialName("source_media_id") val sourceMediaId: String? = null,
+    val media: SourceMediaDto? = null
 )
 
 @Serializable

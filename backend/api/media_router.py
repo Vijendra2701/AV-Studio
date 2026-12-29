@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import shutil
 from pathlib import Path
 
@@ -17,10 +18,11 @@ from av_backend.database.models import Project, SourceMedia, UploadSession, User
 from av_backend.database.session import get_db
 from av_backend.schemas.api_models import InitUploadRequest, SourceMediaResponse, UploadSessionResponse
 from av_backend.security.signing import build_signed_media_url
-from av_backend.security.validation import sanitize_filename, validate_uploaded_media_file
+from av_backend.security.validation import detect_magic_mime, sanitize_filename, validate_uploaded_media_file
 from av_backend.services.storage_service import StorageService
 from av_video.analysis.inspector import extract_thumbnail, probe_media
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/v1/media", tags=["Media"])
 
 
@@ -48,6 +50,37 @@ def _to_media_response(m: SourceMedia, base_url: str) -> SourceMediaResponse:
     )
 
 
+def _infer_filename_with_extension(temp_path: Path, original_filename: str, mime_hint: str | None = None) -> str:
+    """Only when extension is missing (e.g. legacy extensionless file:// copy), infer safe extension from magic bytes."""
+    clean = sanitize_filename(original_filename)
+    if Path(clean).suffix:
+        return clean
+    try:
+        with temp_path.open("rb") as fh:
+            header = fh.read(64)
+        magic = detect_magic_mime(header, "")
+    except Exception:
+        magic = None
+    ext_map = {
+        "video/mp4": ".mp4",
+        "video/quicktime": ".mov",
+        "video/webm": ".webm",
+        "video/x-matroska": ".mkv",
+        "video/x-msvideo": ".avi",
+        "image/png": ".png",
+        "image/jpeg": ".jpg",
+        "image/webp": ".webp",
+        "audio/wav": ".wav",
+        "audio/mpeg": ".mp3",
+        "audio/aac": ".aac",
+        "audio/mp4": ".m4a",
+        "audio/ogg": ".ogg",
+        "audio/flac": ".flac",
+    }
+    ext = ext_map.get(magic or "") or ext_map.get((mime_hint or "").lower(), "")
+    return f"{clean}{ext}" if ext else clean
+
+
 async def _ingest_verified_file(
     db: AsyncSession,
     user: User,
@@ -55,13 +88,20 @@ async def _ingest_verified_file(
     media_type: str,
     original_filename: str,
     temp_path: Path,
+    mime_hint: str | None = None,
 ) -> SourceMedia:
     settings = get_settings()
     storage = StorageService()
     max_bytes = settings.av_max_upload_mb * 1024 * 1024
+    normalized_filename = _infer_filename_with_extension(temp_path, original_filename, mime_hint=mime_hint)
+    effective_path = temp_path
+    if normalized_filename != temp_path.name and not temp_path.suffix and Path(normalized_filename).suffix:
+        renamed = temp_path.with_name(sanitize_filename(normalized_filename))
+        temp_path.replace(renamed)
+        effective_path = renamed
 
     try:
-        detected_mime, size_bytes = validate_uploaded_media_file(temp_path, media_type, max_bytes)
+        detected_mime, size_bytes = validate_uploaded_media_file(effective_path, media_type, max_bytes)
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
@@ -75,10 +115,10 @@ async def _ingest_verified_file(
 
     media_id = new_uuid()
     rel_key, sha256, stored_bytes = storage.store_verified_file(
-        source_path=temp_path,
+        source_path=effective_path,
         user_id=user.id,
         category="sources",
-        filename=original_filename,
+        filename=normalized_filename,
         asset_id=media_id,
     )
     stored_path = storage.resolve_key(rel_key)
@@ -123,7 +163,7 @@ async def _ingest_verified_file(
         user_id=user.id,
         project_id=project_id,
         media_type=media_type,
-        original_filename=sanitize_filename(original_filename),
+        original_filename=sanitize_filename(normalized_filename),
         mime_type=detected_mime,
         file_size_bytes=stored_bytes,
         sha256_checksum=sha256,
@@ -150,6 +190,7 @@ async def _ingest_verified_file(
 @router.post("/upload/init", response_model=UploadSessionResponse)
 async def init_chunked_upload(
     payload: InitUploadRequest,
+    request: Request,
     _: None = Depends(check_general_rate_limit),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -157,6 +198,88 @@ async def init_chunked_upload(
     settings = get_settings()
     if payload.total_size_bytes > settings.av_max_upload_mb * 1024 * 1024:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="File exceeds max upload limit.")
+
+    base_url = str(request.base_url)
+    expected_sha = payload.expected_sha256.lower() if payload.expected_sha256 else None
+    total_chunks = max(1, (payload.total_size_bytes + payload.chunk_size_bytes - 1) // payload.chunk_size_bytes)
+
+    # 1. Server-side idempotency by requested upload_id or (user_id, project_id, sha256, media_type)
+    if payload.upload_id:
+        by_id = await db.scalar(
+            select(UploadSession).where(UploadSession.id == payload.upload_id, UploadSession.user_id == user.id)
+        )
+        if by_id and by_id.status == "completed" and by_id.source_media_id:
+            existing_media = await db.scalar(select(SourceMedia).where(SourceMedia.id == by_id.source_media_id, SourceMedia.user_id == user.id))
+            if existing_media:
+                logger.info("upload_init_reused_completed project=%s upload_id=%s media_id=%s", payload.project_id, by_id.id, existing_media.id)
+                return UploadSessionResponse(
+                    upload_id=by_id.id,
+                    status="completed",
+                    received_bytes=by_id.total_size_bytes,
+                    total_size_bytes=by_id.total_size_bytes,
+                    received_chunks=list(by_id.received_chunks_json or range(total_chunks)),
+                    source_media_id=existing_media.id,
+                    media=_to_media_response(existing_media, base_url),
+                )
+        if by_id and by_id.status == "active" and by_id.total_size_bytes == payload.total_size_bytes:
+            logger.info("upload_init_resumed_by_id project=%s upload_id=%s chunks=%d", payload.project_id, by_id.id, len(by_id.received_chunks_json or []))
+            return UploadSessionResponse(
+                upload_id=by_id.id,
+                status=by_id.status,
+                received_bytes=by_id.received_bytes,
+                total_size_bytes=by_id.total_size_bytes,
+                received_chunks=list(by_id.received_chunks_json or []),
+            )
+
+    if expected_sha and payload.project_id:
+        existing_media = await db.scalar(
+            select(SourceMedia).where(
+                SourceMedia.user_id == user.id,
+                SourceMedia.project_id == payload.project_id,
+                SourceMedia.sha256_checksum == expected_sha,
+                SourceMedia.media_type == payload.media_type,
+            ).order_by(SourceMedia.created_at.desc())
+        )
+        if existing_media:
+            done_session = await db.scalar(
+                select(UploadSession).where(
+                    UploadSession.user_id == user.id,
+                    UploadSession.project_id == payload.project_id,
+                    UploadSession.source_media_id == existing_media.id,
+                ).order_by(UploadSession.created_at.desc())
+            )
+            uid = done_session.id if done_session else existing_media.id
+            logger.info("upload_init_dedup_media project=%s upload_id=%s media_id=%s", payload.project_id, uid, existing_media.id)
+            return UploadSessionResponse(
+                upload_id=uid,
+                status="completed",
+                received_bytes=existing_media.file_size_bytes,
+                total_size_bytes=existing_media.file_size_bytes,
+                received_chunks=list(range(total_chunks)),
+                source_media_id=existing_media.id,
+                media=_to_media_response(existing_media, base_url),
+            )
+
+        active_session = await db.scalar(
+            select(UploadSession).where(
+                UploadSession.user_id == user.id,
+                UploadSession.project_id == payload.project_id,
+                UploadSession.media_type == payload.media_type,
+                UploadSession.expected_sha256 == expected_sha,
+                UploadSession.total_size_bytes == payload.total_size_bytes,
+                UploadSession.status == "active",
+            ).order_by(UploadSession.created_at.desc())
+        )
+        if active_session:
+            logger.info("upload_init_resumed_session project=%s upload_id=%s chunks=%d", payload.project_id, active_session.id, len(active_session.received_chunks_json or []))
+            return UploadSessionResponse(
+                upload_id=active_session.id,
+                status=active_session.status,
+                received_bytes=active_session.received_bytes,
+                total_size_bytes=active_session.total_size_bytes,
+                received_chunks=list(active_session.received_chunks_json or []),
+            )
+
     if user.storage_used_bytes + payload.total_size_bytes > user.storage_quota_bytes:
         raise HTTPException(status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, detail="Storage quota exceeded.")
 
@@ -172,11 +295,12 @@ async def init_chunked_upload(
         mime_type=payload.mime_type,
         total_size_bytes=payload.total_size_bytes,
         chunk_size_bytes=payload.chunk_size_bytes,
-        expected_sha256=payload.expected_sha256,
+        expected_sha256=expected_sha,
         temp_path=str(temp_path),
     )
     db.add(session)
     await db.commit()
+    logger.info("upload_init_created project=%s upload_id=%s bytes=%d", payload.project_id, session.id, session.total_size_bytes)
     return UploadSessionResponse(
         upload_id=session.id,
         status=session.status,
@@ -189,30 +313,50 @@ async def init_chunked_upload(
 @router.get("/upload/{upload_id}", response_model=UploadSessionResponse)
 async def get_upload_status(
     upload_id: str,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UploadSessionResponse:
     session = await db.scalar(select(UploadSession).where(UploadSession.id == upload_id, UploadSession.user_id == user.id))
     if not session:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Upload session not found.")
+    media_dto = None
+    if session.status == "completed" and session.source_media_id:
+        media_row = await db.scalar(select(SourceMedia).where(SourceMedia.id == session.source_media_id, SourceMedia.user_id == user.id))
+        if media_row:
+            media_dto = _to_media_response(media_row, str(request.base_url))
     return UploadSessionResponse(
         upload_id=session.id,
         status=session.status,
         received_bytes=session.received_bytes,
         total_size_bytes=session.total_size_bytes,
         received_chunks=list(session.received_chunks_json or []),
+        source_media_id=session.source_media_id,
+        media=media_dto,
     )
 
 
 @router.put("/upload/{upload_id}/chunk", response_model=UploadSessionResponse)
 async def upload_chunk(
     upload_id: str,
+    request: Request,
     chunk_index: int = Query(ge=0),
     file: UploadFile = File(...),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> UploadSessionResponse:
     session = await db.scalar(select(UploadSession).where(UploadSession.id == upload_id, UploadSession.user_id == user.id))
+    if session and session.status == "completed" and session.source_media_id:
+        media_row = await db.scalar(select(SourceMedia).where(SourceMedia.id == session.source_media_id, SourceMedia.user_id == user.id))
+        return UploadSessionResponse(
+            upload_id=session.id,
+            status="completed",
+            received_bytes=session.received_bytes,
+            total_size_bytes=session.total_size_bytes,
+            received_chunks=list(session.received_chunks_json or []),
+            source_media_id=session.source_media_id,
+            media=_to_media_response(media_row, str(request.base_url)) if media_row else None,
+        )
     if not session or session.status != "active":
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Active upload session not found.")
 
@@ -231,6 +375,7 @@ async def upload_chunk(
         session.received_bytes += len(data)
     session.received_chunks_json = sorted(chunks)
     await db.commit()
+    logger.info("upload_chunk_ack project=%s upload_id=%s chunk=%d received_bytes=%d", session.project_id, session.id, chunk_index, session.received_bytes)
     return UploadSessionResponse(
         upload_id=session.id,
         status=session.status,
@@ -247,9 +392,29 @@ async def complete_chunked_upload(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ) -> SourceMediaResponse:
+    base_url = str(request.base_url)
     session = await db.scalar(select(UploadSession).where(UploadSession.id == upload_id, UploadSession.user_id == user.id))
     if not session:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Upload session not found.")
+
+    # Idempotent completion recovery: if already confirmed (e.g. lost HTTP response), return saved media directly
+    if session.status == "completed":
+        existing_media = None
+        if session.source_media_id:
+            existing_media = await db.scalar(
+                select(SourceMedia).where(SourceMedia.id == session.source_media_id, SourceMedia.user_id == user.id)
+            )
+        if not existing_media and session.expected_sha256:
+            existing_media = await db.scalar(
+                select(SourceMedia).where(
+                    SourceMedia.user_id == user.id,
+                    SourceMedia.project_id == session.project_id,
+                    SourceMedia.sha256_checksum == session.expected_sha256.lower(),
+                ).order_by(SourceMedia.created_at.desc())
+            )
+        if existing_media:
+            logger.info("upload_complete_idempotent project=%s upload_id=%s media_id=%s", session.project_id, session.id, existing_media.id)
+            return _to_media_response(existing_media, base_url)
 
     temp_path = Path(session.temp_path)
     if not temp_path.is_file():
@@ -259,6 +424,8 @@ async def complete_chunked_upload(
     if session.expected_sha256:
         actual = storage.compute_sha256(temp_path)
         if actual.lower() != session.expected_sha256.lower():
+            session.status = "failed"
+            await db.commit()
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Checksum mismatch after chunk assembly.")
 
     try:
@@ -269,13 +436,20 @@ async def complete_chunked_upload(
             media_type=session.media_type,
             original_filename=session.filename,
             temp_path=temp_path,
+            mime_hint=session.mime_type,
         )
         session.status = "completed"
+        session.source_media_id = media.id
         await db.commit()
+        logger.info("upload_complete_confirmed project=%s upload_id=%s media_id=%s bytes=%d", session.project_id, session.id, media.id, media.file_size_bytes)
+    except HTTPException:
+        session.status = "failed"
+        await db.commit()
+        raise
     finally:
         shutil.rmtree(temp_path.parent, ignore_errors=True)
 
-    return _to_media_response(media, str(request.base_url))
+    return _to_media_response(media, base_url)
 
 
 @router.post("/upload/direct", response_model=SourceMediaResponse, status_code=status.HTTP_201_CREATED)

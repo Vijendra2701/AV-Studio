@@ -30,23 +30,20 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import com.avstudio.app.*
+import com.avstudio.app.data.ProcessingPipelineState
+import com.avstudio.app.data.ProcessingStateMachine
 import com.avstudio.core.model.ConversationMessageDto
 import com.avstudio.core.model.ProcessingJobDto
 import com.avstudio.core.ui.VioletAccent
 import com.avstudio.core.ui.VioletPrimary
 
 private fun friendlyStageLabel(stage: String): String = when (stage) {
-    "queued" -> "Queued for AI processing..."
-    "analyzing_media" -> "Analysing your video & audio..."
+    "queued" -> "Queued for AI editing..."
+    "analyzing_media" -> "Analysing video..."
     "understanding_instructions" -> "Understanding your command..."
-    "searching_internet" -> "Searching approved internet sources..."
-    "checking_licences" -> "Checking copyright & media licences..."
-    "downloading_assets" -> "Downloading verified assets..."
-    "creating_plan" -> "Planning scenes, music & effects..."
-    "generating_assets" -> "Synchronising music, SFX & visuals..."
-    "editing_video" -> "Rendering your edited video..."
-    "self_correcting" -> "Refining edits for quality..."
-    "checking_quality" -> "Verifying output streams & quality..."
+    "searching_internet", "checking_licences", "downloading_assets", "creating_plan", "generating_assets" -> "Applying video edits..."
+    "editing_video", "self_correcting" -> "Rendering video..."
+    "checking_quality" -> "Validating final video..."
     "completed" -> "Your edited video is ready."
     else -> stage.replace('_', ' ').replaceFirstChar { it.uppercase() }
 }
@@ -145,7 +142,8 @@ fun AiChatScreen(
                 .imePadding()
         ) {
             val job = state.activeJob
-            val running = job?.status == "running" || job?.status == "queued"
+            val pState = state.pipelineState
+            val running = pState.isUploadStage || pState.isEditingStage || job?.status == "running" || job?.status == "queued"
             LazyColumn(
                 state = listState,
                 modifier = Modifier.weight(1f),
@@ -154,8 +152,25 @@ fun AiChatScreen(
             ) {
                 item {
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        if (job != null && (job.status == "queued" || job.status == "running" || job.status == "failed")) {
-                            ProcessingProgressCard(job = job, onCancel = onCancelJob, onRetry = onRetryJob)
+                        if (pState.isUploadStage) {
+                            UploadStageProgressCard(
+                                state = pState,
+                                uploadProgress = state.uploadProgress ?: 0f,
+                                statusText = state.uploadStatusText
+                            )
+                        } else if (job != null && (job.status == "queued" || job.status == "running" || job.status == "failed")) {
+                            ProcessingProgressCard(
+                                job = job,
+                                canRetryEditOnly = state.canRetryEditOnly || state.projectMedia.isNotEmpty(),
+                                onCancel = onCancelJob,
+                                onRetry = onRetryJob
+                            )
+                        } else if (pState == ProcessingPipelineState.FAILED) {
+                            FailedPipelineCard(
+                                message = state.pipelineMessage ?: state.errorBanner ?: "Processing failed",
+                                canRetryEditOnly = state.canRetryEditOnly || state.projectMedia.isNotEmpty(),
+                                onRetry = onRetryJob
+                            )
                         }
 
                         if (activeVersion != null) {
@@ -344,7 +359,14 @@ fun AiChatScreen(
 }
 
 @Composable
-private fun ProcessingProgressCard(job: ProcessingJobDto, onCancel: () -> Unit, onRetry: () -> Unit) {
+private fun UploadStageProgressCard(
+    state: ProcessingPipelineState,
+    uploadProgress: Float,
+    statusText: String?
+) {
+    val pct = (uploadProgress * 100f).toInt().coerceIn(0, 100)
+    val label = statusText?.takeIf { it.isNotBlank() }
+        ?: ProcessingStateMachine.formatStageText(state, uploadPercent = pct)
     Card(
         modifier = Modifier.fillMaxWidth(),
         colors = CardDefaults.cardColors(containerColor = VioletPrimary.copy(alpha = 0.14f)),
@@ -352,11 +374,68 @@ private fun ProcessingProgressCard(job: ProcessingJobDto, onCancel: () -> Unit, 
     ) {
         Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Text(friendlyStageLabel(job.currentStage), style = MaterialTheme.typography.titleMedium, modifier = Modifier.weight(1f))
+                Text("Stage 1 • Video Uploading", style = MaterialTheme.typography.labelMedium, color = VioletAccent)
+                Text("$pct%", style = MaterialTheme.typography.labelSmall, color = VioletAccent)
+            }
+            Text(label, style = MaterialTheme.typography.titleMedium)
+            if (state == ProcessingPipelineState.CONFIRMING_UPLOAD || state == ProcessingPipelineState.PREPARING) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            } else {
+                LinearProgressIndicator(progress = { uploadProgress.coerceIn(0f, 1f) }, modifier = Modifier.fillMaxWidth())
+            }
+        }
+    }
+}
+
+@Composable
+private fun FailedPipelineCard(
+    message: String,
+    canRetryEditOnly: Boolean,
+    onRetry: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f)),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                if (canRetryEditOnly) "Stage 2 • Video Editing Failed (Upload Saved)" else "Stage 1 • Upload Failed",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.error
+            )
+            Text(message, style = MaterialTheme.typography.bodyMedium)
+            FilledTonalButton(onClick = onRetry) {
+                Text(if (canRetryEditOnly) "Retry Editing" else "Retry Upload")
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProcessingProgressCard(
+    job: ProcessingJobDto,
+    canRetryEditOnly: Boolean,
+    onCancel: () -> Unit,
+    onRetry: () -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        colors = CardDefaults.cardColors(containerColor = VioletPrimary.copy(alpha = 0.14f)),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Stage 2 • Video Editing", style = MaterialTheme.typography.labelMedium, color = VioletAccent)
+                    Text(friendlyStageLabel(job.currentStage), style = MaterialTheme.typography.titleMedium)
+                }
                 if (job.status == "queued" || job.status == "running") {
                     TextButton(onClick = onCancel) { Text("Cancel") }
                 } else if (job.status == "failed") {
-                    TextButton(onClick = onRetry) { Text("Retry") }
+                    FilledTonalButton(onClick = onRetry) {
+                        Text(if (canRetryEditOnly) "Retry Editing" else "Retry")
+                    }
                 }
             }
             Text(job.stageMessage, style = MaterialTheme.typography.bodyMedium)

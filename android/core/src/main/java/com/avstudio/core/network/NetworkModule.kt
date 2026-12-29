@@ -104,9 +104,20 @@ object NetworkModule {
 
         val coldStartRetryInterceptor = Interceptor { chain ->
             val req = chain.request()
-            val retryableMethod = req.method.equals("GET", ignoreCase = true) ||
+            val path = req.url.encodedPath
+            val isIdempotentUploadControl = req.method.equals("POST", ignoreCase = true) && (
+                path.endsWith("/media/upload/init") ||
+                    path.endsWith("/complete") ||
+                    path.endsWith("/edit") ||
+                    path.endsWith("/auth/login")
+                )
+            val retryableGateway = req.method.equals("GET", ignoreCase = true) ||
                 req.method.equals("HEAD", ignoreCase = true) ||
-                req.url.encodedPath.endsWith("/auth/login")
+                isIdempotentUploadControl
+            val retryableIo = req.method.equals("GET", ignoreCase = true) ||
+                req.method.equals("HEAD", ignoreCase = true) ||
+                path.endsWith("/media/upload/init") ||
+                path.endsWith("/auth/login")
             var attempt = 0
             var lastEx: IOException? = null
             var response: Response? = null
@@ -114,12 +125,12 @@ object NetworkModule {
                 try {
                     response?.close()
                     response = chain.proceed(req)
-                    if (!retryableMethod || response.code !in setOf(502, 503, 504)) {
+                    if (!retryableGateway || response.code !in setOf(502, 503, 504)) {
                         return@Interceptor response
                     }
                 } catch (ioe: IOException) {
                     lastEx = ioe
-                    if (!retryableMethod) throw ioe
+                    if (!retryableIo) throw ioe
                 }
                 attempt++
                 if (attempt < 3) {

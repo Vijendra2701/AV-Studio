@@ -2,11 +2,15 @@ package com.avstudio.app
 
 import android.content.Context
 import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.avstudio.app.data.AppUpdater
 import com.avstudio.app.data.ChunkedUploadManager
+import com.avstudio.app.data.ProcessingPipelineState
+import com.avstudio.app.data.ProcessingStateMachine
 import com.avstudio.app.data.SettingsDataStore
+import com.avstudio.app.data.UploadDiagnostics
 import com.avstudio.app.data.local.ActiveJobEntity
 import com.avstudio.app.data.local.CachedProjectEntity
 import com.avstudio.app.data.local.PendingUploadJobEntity
@@ -23,6 +27,7 @@ import com.avstudio.core.security.TokenStore
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.*
@@ -62,6 +67,10 @@ data class AppUiState(
     val lastInputMode: String = "text",
     val lastInternetOptions: InternetMediaOptions = InternetMediaOptions(),
     val lastAudioPreference: String = "follow_command",
+    val pipelineState: ProcessingPipelineState = ProcessingPipelineState.IDLE,
+    val pipelineMessage: String? = null,
+    val activePendingUpload: PendingUploadJobEntity? = null,
+    val canRetryEditOnly: Boolean = false,
     val uploadProgress: Float? = null,
     val uploadStatusText: String? = null,
     val brandKits: List<BrandProfileDto> = emptyList(),
@@ -100,6 +109,8 @@ class AppViewModel @Inject constructor(
 ) : ViewModel() {
 
     private var pollingJob: Job? = null
+    @Volatile
+    private var submissionInFlight: Boolean = false
 
     private val _state = MutableStateFlow(
         AppUiState(
@@ -113,6 +124,7 @@ class AppViewModel @Inject constructor(
         cacheDao.observeRunningJobs().stateIn(viewModelScope, SharingStarted.Lazily, emptyList())
 
     init {
+        observeActiveProjectRoomState()
         viewModelScope.launch {
             settingsStore.themeMode.collect { mode ->
                 _state.update { it.copy(themeMode = mode) }
@@ -135,6 +147,68 @@ class AppViewModel @Inject constructor(
             resumeOngoingJobsIfAny()
         } else {
             wakeCloudBackend()
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun observeActiveProjectRoomState() {
+        viewModelScope.launch {
+            _state.map { it.activeProject?.id }
+                .distinctUntilChanged()
+                .flatMapLatest { pid ->
+                    if (pid == null) flowOf(null to emptyList())
+                    else combine(
+                        cacheDao.observePendingUploadForProject(pid),
+                        cacheDao.observeRunningJobs()
+                    ) { pending, jobs -> pending to jobs.filter { it.projectId == pid } }
+                }
+                .collect { (pending, pidJobs) ->
+                    val current = _state.value
+                    val pid = current.activeProject?.id ?: return@collect
+                    if (pending == null && pidJobs.isEmpty()) return@collect
+
+                    val uploadRow = pidJobs.firstOrNull { it.jobType == "upload" }
+                    val pendingState = ProcessingStateMachine.parse(pending?.state)
+                    val safeNextState = if (pending != null) {
+                        if (pendingState.isTerminal || current.pipelineState == ProcessingPipelineState.IDLE ||
+                            ProcessingStateMachine.canTransition(current.pipelineState, pendingState)
+                        ) pendingState else current.pipelineState
+                    } else current.pipelineState
+
+                    val upPct = (uploadRow?.progressPercent?.toFloat()?.div(100f))?.coerceIn(0f, 1f)
+                        ?: when (safeNextState) {
+                            ProcessingPipelineState.UPLOADED -> 1f
+                            ProcessingPipelineState.CONFIRMING_UPLOAD -> 1f
+                            else -> current.uploadProgress
+                        }
+                    val upText = uploadRow?.message ?: if (safeNextState.isUploadStage) {
+                        ProcessingStateMachine.formatStageText(safeNextState, uploadPercent = ((upPct ?: 0f) * 100).toInt())
+                    } else current.uploadStatusText
+
+                    val retryEditOnly = (pending?.canRetryEditOnly == true) || current.projectMedia.isNotEmpty()
+                    val stageMsg = pending?.errorMessage?.takeIf { safeNextState == ProcessingPipelineState.FAILED }
+                        ?: uploadRow?.message
+                        ?: current.pipelineMessage
+
+                    _state.update { st ->
+                        st.copy(
+                            activePendingUpload = pending,
+                            pipelineState = safeNextState,
+                            pipelineMessage = stageMsg,
+                            canRetryEditOnly = retryEditOnly,
+                            uploadProgress = if (safeNextState.isUploadStage) upPct else null,
+                            uploadStatusText = if (safeNextState.isUploadStage) upText else null,
+                            errorBanner = if (safeNextState == ProcessingPipelineState.FAILED && !pending?.errorMessage.isNullOrBlank()) {
+                                pending?.errorMessage
+                            } else st.errorBanner
+                        )
+                    }
+
+                    val editJobId = pending?.editingJobId
+                    if (!editJobId.isNullOrBlank() && current.activeJob?.id != editJobId && safeNextState.isEditingStage) {
+                        pollJobUntilDone(editJobId, pid)
+                    }
+                }
         }
     }
 
@@ -363,7 +437,18 @@ class AppViewModel @Inject constructor(
                     runCatching { api.getYouTubeAssistant(projectId, p.activeVersionId) }.getOrNull()
                 } else null
                 val jobs = api.listJobs(projectId)
+                val pending = cacheDao.getLatestPendingUploadForProject(projectId)
                 val active = jobs.firstOrNull { it.status == "queued" || it.status == "running" }
+                val latestJob = active ?: jobs.firstOrNull()
+                val resolvedState = when {
+                    active != null -> ProcessingStateMachine.mapServerStageToState(active.status, active.currentStage)
+                    pending != null && ProcessingStateMachine.parse(pending.state).isUploadStage ->
+                        ProcessingStateMachine.parse(pending.state)
+                    latestJob != null -> ProcessingStateMachine.mapServerStageToState(latestJob.status, latestJob.currentStage)
+                    pending != null -> ProcessingStateMachine.parse(pending.state)
+                    else -> ProcessingPipelineState.IDLE
+                }
+                val retryEditOnly = (pending?.canRetryEditOnly == true) || media.isNotEmpty()
                 _state.update {
                     it.copy(
                         isBusy = false,
@@ -375,7 +460,12 @@ class AppViewModel @Inject constructor(
                         exports = exps,
                         youtubePackage = ytPkg,
                         versionCompare = null,
-                        activeJob = active
+                        activeJob = active ?: latestJob?.takeIf { j -> j.status == "failed" },
+                        activePendingUpload = pending,
+                        pipelineState = resolvedState,
+                        canRetryEditOnly = retryEditOnly,
+                        uploadProgress = if (resolvedState.isUploadStage) 0f else null,
+                        uploadStatusText = if (resolvedState.isUploadStage) ProcessingStateMachine.formatStageText(resolvedState) else null
                     )
                 }
                 if (active != null) pollJobUntilDone(active.id, projectId)
@@ -400,20 +490,25 @@ class AppViewModel @Inject constructor(
         generateYoutubePackage: Boolean = false,
         onStarted: (String) -> Unit
     ) {
+        if (submissionInFlight || _state.value.isBusy) return
+        submissionInFlight = true
+        _state.update {
+            it.copy(
+                isBusy = true,
+                errorBanner = null,
+                pipelineState = ProcessingPipelineState.PREPARING,
+                pipelineMessage = "Preparing video for upload...",
+                canRetryEditOnly = false,
+                uploadProgress = 0f,
+                uploadStatusText = "Preparing video for upload...",
+                lastCommandText = instruction,
+                lastInputMode = inputMode,
+                lastInternetOptions = internetOptions,
+                lastAudioPreference = audioPreference
+            )
+        }
         viewModelScope.launch {
-            _state.update {
-                it.copy(
-                    isBusy = true,
-                    errorBanner = null,
-                    uploadProgress = 0f,
-                    uploadStatusText = "Preparing background upload...",
-                    lastCommandText = instruction,
-                    lastInputMode = inputMode,
-                    lastInternetOptions = internetOptions,
-                    lastAudioPreference = audioPreference
-                )
-            }
-            runCatching {
+            try {
                 val project = api.createProject(
                     ProjectCreateDto(
                         title = title.ifBlank { "AI Edit ${System.currentTimeMillis() / 1000}" },
@@ -426,7 +521,28 @@ class AppViewModel @Inject constructor(
                 val stagedDir = File(context.filesDir, "staged_uploads/$workId").apply { mkdirs() }
                 val stagedSpecs = withContext(Dispatchers.IO) {
                     items.mapIndexed { idx, item ->
-                        val stagedFile = File(stagedDir, "media_${idx}_${System.currentTimeMillis()}")
+                        var displayName = item.label.ifBlank { "media_${idx}_${System.currentTimeMillis()}" }
+                        val resolvedMime = context.contentResolver.getType(item.uri) ?: when (item.mediaType) {
+                            "image" -> "image/jpeg"
+                            "audio" -> "audio/mp4"
+                            else -> "video/mp4"
+                        }
+                        if ("content".equals(item.uri.scheme, ignoreCase = true)) {
+                            context.contentResolver.query(
+                                item.uri,
+                                arrayOf(OpenableColumns.DISPLAY_NAME),
+                                null,
+                                null,
+                                null
+                            )?.use { cur ->
+                                val nameIdx = cur.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                if (cur.moveToFirst() && nameIdx >= 0) {
+                                    cur.getString(nameIdx)?.takeIf { n -> n.isNotBlank() }?.let { n -> displayName = n }
+                                }
+                            }
+                        }
+                        val safeName = ChunkedUploadManager.ensureFilenameExtension(displayName, resolvedMime, item.mediaType)
+                        val stagedFile = File(stagedDir, "${idx}_$safeName")
                         val copied = runCatching {
                             context.contentResolver.openInputStream(item.uri)?.use { inp ->
                                 stagedFile.outputStream().use { out -> inp.copyTo(out, 256 * 1024) }
@@ -434,79 +550,105 @@ class AppViewModel @Inject constructor(
                             stagedFile.exists() && stagedFile.length() > 0
                         }.getOrDefault(false)
                         if (copied) {
-                            StagedMediaSpec(Uri.fromFile(stagedFile).toString(), item.mediaType, item.label, isTempCopy = true)
+                            StagedMediaSpec(
+                                uriString = Uri.fromFile(stagedFile).toString(),
+                                mediaType = item.mediaType,
+                                label = item.label,
+                                isTempCopy = true,
+                                originalFilename = safeName,
+                                mimeType = resolvedMime
+                            )
                         } else {
                             runCatching {
                                 context.contentResolver.takePersistableUriPermission(
                                     item.uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION
                                 )
                             }
-                            StagedMediaSpec(item.uri.toString(), item.mediaType, item.label, isTempCopy = false)
+                            StagedMediaSpec(
+                                uriString = item.uri.toString(),
+                                mediaType = item.mediaType,
+                                label = item.label,
+                                isTempCopy = false,
+                                originalFilename = safeName,
+                                mimeType = resolvedMime
+                            )
                         }
                     }
                 }
-                cacheDao.upsertPendingUploadJob(
-                    PendingUploadJobEntity(
-                        workId = workId,
+                val pendingEntity = PendingUploadJobEntity(
+                    workId = workId,
+                    projectId = project.id,
+                    title = project.title,
+                    platform = platform,
+                    aspectRatio = aspectRatio,
+                    brandProfileId = brandProfileId,
+                    stagedMediaJson = UploadAndEditWorker.encodeSpecs(stagedSpecs),
+                    instruction = instruction,
+                    inputMode = inputMode,
+                    multiClipCount = multiClipCount,
+                    internetOptionsJson = UploadAndEditWorker.encodeInet(internetOptions),
+                    audioPreference = audioPreference,
+                    editingStyle = editingStyle,
+                    generateYoutubePackage = generateYoutubePackage,
+                    status = "uploading",
+                    createdAtEpochMs = System.currentTimeMillis(),
+                    state = ProcessingPipelineState.UPLOADING.name,
+                    confirmedMediaIdsJson = "{}",
+                    editingJobId = null,
+                    retryCount = 0,
+                    errorMessage = null,
+                    canRetryEditOnly = false,
+                    updatedAtEpochMs = System.currentTimeMillis()
+                )
+                cacheDao.upsertPendingUploadJob(pendingEntity)
+                cacheDao.upsertJob(
+                    ActiveJobEntity(
+                        jobId = "upload_$workId",
                         projectId = project.id,
-                        title = project.title,
-                        platform = platform,
-                        aspectRatio = aspectRatio,
-                        brandProfileId = brandProfileId,
-                        stagedMediaJson = UploadAndEditWorker.encodeSpecs(stagedSpecs),
-                        instruction = instruction,
-                        inputMode = inputMode,
-                        multiClipCount = multiClipCount,
-                        internetOptionsJson = UploadAndEditWorker.encodeInet(internetOptions),
-                        audioPreference = audioPreference,
-                        editingStyle = editingStyle,
-                        generateYoutubePackage = generateYoutubePackage,
-                        status = "uploading",
-                        createdAtEpochMs = System.currentTimeMillis()
+                        jobType = "upload",
+                        status = "running",
+                        stage = "uploading",
+                        progressPercent = 0.0,
+                        message = "Uploading video — 0%",
+                        updatedAtEpochMs = System.currentTimeMillis()
                     )
+                )
+                UploadDiagnostics.log(
+                    event = "submission_enqueued",
+                    projectId = project.id,
+                    workerId = workId,
+                    stateChange = "PREPARING->UPLOADING"
                 )
                 UploadAndEditWorker.enqueue(context, workId)
                 _state.update {
                     it.copy(
                         isBusy = false,
-                        uploadProgress = null,
-                        uploadStatusText = null,
                         activeProject = project,
+                        projectMedia = emptyList(),
+                        projectVersions = emptyList(),
+                        activeJob = null,
+                        activePendingUpload = pendingEntity,
+                        pipelineState = ProcessingPipelineState.UPLOADING,
+                        uploadProgress = 0f,
+                        uploadStatusText = "Uploading video — 0%",
+                        canRetryEditOnly = false,
                         voiceTranscriptDraft = ""
                     )
                 }
                 onStarted(project.id)
                 openProject(project.id)
-                watchProjectBackgroundJobs(project.id)
-            }.onFailure { err ->
+            } catch (err: Throwable) {
                 _state.update {
                     it.copy(
                         isBusy = false,
+                        pipelineState = ProcessingPipelineState.FAILED,
                         uploadProgress = null,
                         uploadStatusText = null,
                         errorBanner = "Project failed: ${err.message}"
                     )
                 }
-            }
-        }
-    }
-
-    private fun watchProjectBackgroundJobs(projectId: String) {
-        pollingJob?.cancel()
-        pollingJob = viewModelScope.launch {
-            repeat(900) {
-                val jobs = runCatching { api.listJobs(projectId) }.getOrNull()
-                val active = jobs?.firstOrNull { it.status == "queued" || it.status == "running" }
-                val latest = jobs?.firstOrNull()
-                if (active != null) {
-                    _state.update { it.copy(activeJob = active) }
-                } else if (latest != null && (latest.status == "completed" || latest.status == "failed" || latest.status == "cancelled")) {
-                    _state.update { it.copy(activeJob = latest) }
-                    openProject(projectId)
-                    refreshDashboard()
-                    return@launch
-                }
-                delay(2000)
+            } finally {
+                submissionInFlight = false
             }
         }
     }
@@ -518,22 +660,28 @@ class AppViewModel @Inject constructor(
         internetOptions: InternetMediaOptions = InternetMediaOptions(),
         audioPreference: String = "follow_command"
     ) {
-        val projectId = _state.value.activeProject?.id ?: return
+        val st = _state.value
+        val projectId = st.activeProject?.id ?: return
+        if (submissionInFlight || st.isBusy || st.pipelineState.isUploadStage || st.pipelineState.isEditingStage) return
+        submissionInFlight = true
+        val reqId = UUID.randomUUID().toString()
+        _state.update {
+            it.copy(
+                isBusy = true,
+                errorBanner = null,
+                pipelineState = if (song != null) ProcessingPipelineState.UPLOADING else ProcessingPipelineState.QUEUED,
+                pipelineMessage = if (song != null) "Uploading audio track..." else "Queued for AI editing...",
+                lastCommandText = instruction,
+                lastInputMode = inputMode,
+                lastInternetOptions = internetOptions,
+                lastAudioPreference = audioPreference
+            )
+        }
         viewModelScope.launch {
-            _state.update {
-                it.copy(
-                    isBusy = true,
-                    errorBanner = null,
-                    lastCommandText = instruction,
-                    lastInputMode = inputMode,
-                    lastInternetOptions = internetOptions,
-                    lastAudioPreference = audioPreference
-                )
-            }
-            runCatching {
+            try {
                 if (song != null) {
                     val track = uploadManager.uploadMediaResumable(projectId, song, "audio") { _ -> }
-                    _state.update { it.copy(projectMedia = it.projectMedia + track) }
+                    _state.update { it.copy(projectMedia = it.projectMedia + track, canRetryEditOnly = true) }
                 }
                 val jobs = api.startAutonomousEdit(
                     projectId,
@@ -546,23 +694,89 @@ class AppViewModel @Inject constructor(
                         preserveOriginalVoice = internetOptions.preserveOriginalVoice,
                         autoSyncMedia = internetOptions.autoSyncMedia,
                         audioPreference = audioPreference,
-                        clientRequestId = UUID.randomUUID().toString()
+                        clientRequestId = reqId
                     )
                 )
                 val job = jobs.first()
+                UploadDiagnostics.log(
+                    event = "followup_edit_reusing_media",
+                    projectId = projectId,
+                    editingJobId = job.id,
+                    stateChange = "UPLOADED->QUEUED",
+                    transmissionCount = if (song != null) 1 else 0
+                )
+                cacheDao.getLatestPendingUploadForProject(projectId)?.let { pending ->
+                    cacheDao.updatePendingUploadDetails(
+                        workId = pending.workId,
+                        status = job.status,
+                        state = ProcessingPipelineState.QUEUED.name,
+                        confirmedMediaIdsJson = pending.confirmedMediaIdsJson,
+                        editingJobId = job.id,
+                        retryCount = 0,
+                        errorMessage = null,
+                        canRetryEditOnly = true
+                    )
+                }
                 JobMonitorWorker.enqueue(context, job.id, projectId)
-                _state.update { it.copy(isBusy = false, activeJob = job, voiceTranscriptDraft = "") }
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        activeJob = job,
+                        pipelineState = ProcessingPipelineState.QUEUED,
+                        pipelineMessage = "Queued for AI editing...",
+                        canRetryEditOnly = true,
+                        uploadProgress = null,
+                        uploadStatusText = null,
+                        voiceTranscriptDraft = ""
+                    )
+                }
                 pollJobUntilDone(job.id, projectId)
-            }.onFailure { err ->
-                _state.update { it.copy(isBusy = false, errorBanner = err.message) }
+            } catch (err: Throwable) {
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        pipelineState = ProcessingPipelineState.FAILED,
+                        errorBanner = ProcessingStateMachine.friendlyErrorMessage(err)
+                    )
+                }
+            } finally {
+                submissionInFlight = false
             }
         }
     }
 
     fun retryLastFailedInstruction() {
         val st = _state.value
+        val pending = st.activePendingUpload
+        // If upload itself failed before server confirmed media_id, resume the existing checkpoint worker (NEVER recreate project).
+        if (!st.canRetryEditOnly && pending != null && pending.editingJobId.isNullOrBlank()) {
+            viewModelScope.launch {
+                cacheDao.updatePendingUploadDetails(
+                    workId = pending.workId,
+                    status = "uploading",
+                    state = ProcessingPipelineState.UPLOADING.name,
+                    confirmedMediaIdsJson = pending.confirmedMediaIdsJson,
+                    editingJobId = null,
+                    retryCount = 0,
+                    errorMessage = null,
+                    canRetryEditOnly = false
+                )
+                _state.update {
+                    it.copy(
+                        errorBanner = null,
+                        pipelineState = ProcessingPipelineState.UPLOADING,
+                        uploadProgress = 0f,
+                        uploadStatusText = "Resuming upload..."
+                    )
+                }
+                UploadAndEditWorker.enqueue(context, pending.workId, replaceExisting = true)
+            }
+            return
+        }
+
+        // Media already exists on the server: retry ONLY editing using existing media IDs!
         val fallbackCmd = st.lastCommandText.ifBlank {
-            st.conversation.lastOrNull { it.role == "user" }?.messageText ?: "Retry edit"
+            pending?.instruction ?: st.conversation.lastOrNull { it.role == "user" }?.messageText ?: "Retry edit"
         }
         sendConversationalInstruction(
             instruction = fallbackCmd,
@@ -574,12 +788,19 @@ class AppViewModel @Inject constructor(
 
     private fun resumeOngoingJobsIfAny() {
         viewModelScope.launch {
-            runCatching { api.listJobs() }.onSuccess { jobs ->
+            runCatching {
+                val jobs = api.listJobs()
                 val active = jobs.firstOrNull { it.status == "queued" || it.status == "running" }
                 val activePid = active?.projectId
                 if (active != null && activePid != null) {
+                    JobMonitorWorker.enqueue(context, active.id, activePid)
                     _state.update { it.copy(activeJob = active) }
                     pollJobUntilDone(active.id, activePid)
+                }
+                // Ensure any pending upload that hasn't reached COMPLETED/FAILED continues with ExistingWorkPolicy.KEEP
+                val pendingUploads = cacheDao.listActivePendingUploadJobs()
+                pendingUploads.firstOrNull { it.editingJobId.isNullOrBlank() && it.state != ProcessingPipelineState.FAILED.name }?.let { pending ->
+                    UploadAndEditWorker.enqueue(context, pending.workId, replaceExisting = false)
                 }
             }
         }
@@ -593,23 +814,41 @@ class AppViewModel @Inject constructor(
                 val job = runCatching { api.getJob(jobId) }.getOrNull()
                 if (job != null) {
                     backoff = 0
-                    _state.update { it.copy(activeJob = job) }
+                    val mapped = ProcessingStateMachine.mapServerStageToState(job.status, job.currentStage)
+                    val pct = job.progressPercent?.toInt()
+                    val msg = ProcessingStateMachine.formatStageText(mapped, job.currentStage, editPercent = pct)
+                    _state.update { st ->
+                        val nextState = if (st.activeProject?.id == projectId) {
+                            ProcessingStateMachine.transition(st.pipelineState, mapped, "ui_poll")
+                        } else st.pipelineState
+                        st.copy(
+                            activeJob = job,
+                            pipelineState = if (st.activeProject?.id == projectId) nextState else st.pipelineState,
+                            pipelineMessage = if (st.activeProject?.id == projectId) msg else st.pipelineMessage,
+                            uploadProgress = null,
+                            uploadStatusText = null
+                        )
+                    }
                     cacheDao.upsertJob(
-                        ActiveJobEntity(job.id, projectId, job.jobType, job.status, job.currentStage, job.progressPercent, job.stageMessage, System.currentTimeMillis())
+                        ActiveJobEntity(job.id, projectId, job.jobType, job.status, job.currentStage, job.progressPercent, msg, System.currentTimeMillis())
                     )
                     if (job.status == "completed" || job.status == "failed" || job.status == "cancelled") {
                         refreshDashboard()
                         if (_state.value.activeProject?.id == projectId) {
                             runCatching {
+                                val latestPending = cacheDao.getLatestPendingUploadForProject(projectId)
                                 _state.update {
                                     it.copy(
                                         activeProject = api.getProject(projectId),
+                                        projectMedia = api.listProjectMedia(projectId),
                                         projectVersions = api.listVersions(projectId),
                                         projectLicences = runCatching { api.listProjectLicences(projectId) }.getOrDefault(emptyList()),
                                         conversation = api.getConversation(projectId),
                                         exports = api.listProjectExports(projectId),
                                         youtubePackage = runCatching { api.getYouTubeAssistant(projectId) }.getOrNull(),
-                                        versionCompare = null
+                                        versionCompare = null,
+                                        activePendingUpload = latestPending,
+                                        canRetryEditOnly = true
                                     )
                                 }
                             }

@@ -322,24 +322,33 @@ fun NewProjectScreen(
                 Text(state.errorBanner, color = MaterialTheme.colorScheme.error)
             }
 
+            var submitted by remember { mutableStateOf(false) }
+            LaunchedEffect(state.isBusy, state.errorBanner) {
+                if (!state.isBusy && state.errorBanner != null) {
+                    submitted = false
+                }
+            }
             Button(
                 onClick = {
-                    onLaunchProject(
-                        title,
-                        platform,
-                        aspectRatio,
-                        selectedBrandId,
-                        pickedItems.toList(),
-                        audioInstruction(instruction.ifBlank { "Create a professional engaging video" }, choice),
-                        if (state.recordedVoiceFile != null) "voice" else "text",
-                        if (multiClipCount > 1) multiClipCount else null,
-                        internetOptions,
-                        audioPreferenceParam(choice),
-                        editingStyle,
-                        generateYoutubePkg
-                    )
+                    if (!submitted && !state.isBusy) {
+                        submitted = true
+                        onLaunchProject(
+                            title,
+                            platform,
+                            aspectRatio,
+                            selectedBrandId,
+                            pickedItems.toList(),
+                            audioInstruction(instruction.ifBlank { "Create a professional engaging video" }, choice),
+                            if (state.recordedVoiceFile != null) "voice" else "text",
+                            if (multiClipCount > 1) multiClipCount else null,
+                            internetOptions,
+                            audioPreferenceParam(choice),
+                            editingStyle,
+                            generateYoutubePkg
+                        )
+                    }
                 },
-                enabled = !state.isBusy && !missingSong && pickedItems.any { it.mediaType == "video" || it.mediaType == "image" },
+                enabled = !submitted && !state.isBusy && !missingSong && pickedItems.any { it.mediaType == "video" || it.mediaType == "image" },
                 modifier = Modifier.fillMaxWidth().height(54.dp),
                 shape = RoundedCornerShape(14.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = VioletPrimary)
