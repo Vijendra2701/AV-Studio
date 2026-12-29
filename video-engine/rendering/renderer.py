@@ -776,12 +776,12 @@ def execute_editing_plan(
     # Optional Background Music with Automatic Ducking under Speech
     if music_ops and music_file_path and music_file_path.is_file():
         mop = music_ops[0]
-        inputs.extend(["-stream_loop", "-1", "-i", str(music_file_path)])
+        inputs.extend(["-stream_loop", "-1", "-t", f"{total_dur + 0.25:.3f}", "-i", str(music_file_path)])
         si = next_idx
         next_idx += 1
         fade_out_start = max(0.0, total_dur - mop.fade_out_seconds)
         music_chain = (
-            f"[{si}:a]aresample=48000,aformat=channel_layouts=stereo,apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
+            f"[{si}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
             f"afade=t=in:st=0:d={mop.fade_in_seconds:.2f},"
             f"afade=t=out:st={fade_out_start:.2f}:d={mop.fade_out_seconds:.2f},"
             f"volume={mop.volume:.3f}[bgm]"
@@ -803,15 +803,15 @@ def execute_editing_plan(
         spath = Path(sop.source_path) if sop.source_path else ((sfx_paths or {}).get(sop.query) if sfx_paths else None)
         if not spath or not spath.is_file():
             continue
+        clip_dur = min(total_dur - sop.start_seconds, sop.duration_seconds) if sop.loop else sop.duration_seconds
+        clip_dur = max(0.25, clip_dur)
         if sop.loop:
-            inputs.extend(["-stream_loop", "-1", "-i", str(spath)])
+            inputs.extend(["-stream_loop", "-1", "-t", f"{clip_dur + 0.25:.3f}", "-i", str(spath)])
         else:
             inputs.extend(["-i", str(spath)])
         si = next_idx
         next_idx += 1
         delay_ms = max(0, int(round(sop.start_seconds * 1000)))
-        clip_dur = min(total_dur - sop.start_seconds, sop.duration_seconds) if sop.loop else sop.duration_seconds
-        clip_dur = max(0.25, clip_dur)
         chain = (
             f"[{si}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{clip_dur:.3f},asetpts=PTS-STARTPTS,"
             f"afade=t=in:st=0:d=0.08,volume={sop.volume:.3f}"
