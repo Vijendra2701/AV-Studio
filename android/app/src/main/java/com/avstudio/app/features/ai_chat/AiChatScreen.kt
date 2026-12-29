@@ -60,6 +60,10 @@ fun AiChatScreen(
     onOpenPreview: () -> Unit,
     onOpenExport: () -> Unit,
     onRestoreVersion: (String) -> Unit,
+    onUndo: () -> Unit,
+    onRedo: () -> Unit,
+    onRestoreOriginal: () -> Unit,
+    onDuplicateProject: () -> Unit,
     onCancelJob: () -> Unit,
     onRetryJob: () -> Unit,
     onStartVoiceRecord: () -> Unit,
@@ -196,6 +200,40 @@ fun AiChatScreen(
                                         onClick = { onRestoreVersion(v.id) },
                                         label = { Text("v${v.versionNumber}") }
                                     )
+                                }
+                            }
+                        }
+
+                        if (state.projectVersions.isNotEmpty() || state.activeProject != null) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                OutlinedButton(
+                                    enabled = state.projectVersions.size > 1 && !running,
+                                    onClick = onUndo
+                                ) {
+                                    Icon(Icons.Default.Undo, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Undo")
+                                }
+                                OutlinedButton(enabled = !running, onClick = onRedo) {
+                                    Icon(Icons.Default.Redo, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Redo")
+                                }
+                                OutlinedButton(
+                                    enabled = state.activeProject?.activeVersionId != null && !running,
+                                    onClick = onRestoreOriginal
+                                ) {
+                                    Icon(Icons.Default.Restore, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Original")
+                                }
+                                OutlinedButton(enabled = !running && !state.isBusy, onClick = onDuplicateProject) {
+                                    Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("Duplicate")
                                 }
                             }
                         }

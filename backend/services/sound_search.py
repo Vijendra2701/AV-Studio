@@ -29,24 +29,56 @@ def synthesize_sfx_or_ambience_wav(
     rng = np.random.default_rng(42)
 
     low = effect_kind.lower()
-    if "rain" in low or "thunder" in low or "wind" in low:
+    if "rain" in low or "thunder" in low or "wind" in low or "ocean" in low or "traffic" in low or "nature" in low:
         white = rng.normal(0.0, 0.35, size=n).astype(np.float32)
-        # Running-mean lowpass shaping creates realistic warm rainfall hiss without harsh white hiss
-        kernel = np.ones(14, dtype=np.float32) / 14.0
-        rain_base = np.convolve(white, kernel, mode="same")
-        droplets = (rng.random(n) < 0.0025).astype(np.float32) * rng.normal(0.4, 0.15, size=n).astype(np.float32)
-        sig = (rain_base * 0.55 + droplets * 0.35) * (0.85 + 0.15 * np.sin(2.0 * np.pi * 0.25 * t))
-    elif "whoosh" in low or "swoosh" in low:
+        klen = 22 if "wind" in low or "ocean" in low else 14
+        kernel = np.ones(klen, dtype=np.float32) / float(klen)
+        base_env = 0.7 + 0.3 * np.sin(2.0 * np.pi * 0.25 * t)
+        sig = np.convolve(white, kernel, mode="same") * 0.6 * base_env
+        if "thunder" in low:
+            rumble = np.sin(2.0 * np.pi * 55.0 * t) * np.exp(-1.5 * (t % 3.0)) * 0.45
+            sig = sig + rumble
+    elif "whoosh" in low or "swoosh" in low or "transition" in low:
         env = np.sin(np.pi * (t / dur)) ** 2
-        noise = rng.normal(0.0, 0.5, size=n).astype(np.float32)
+        noise = rng.normal(0.0, 0.55, size=n).astype(np.float32)
         kernel = np.ones(8, dtype=np.float32) / 8.0
         sig = np.convolve(noise, kernel, mode="same") * env
+    elif "riser" in low or "suspense" in low:
+        freq = 120.0 + 480.0 * (t / dur) ** 2
+        phase = 2.0 * np.pi * np.cumsum(freq) / sample_rate
+        sig = np.sin(phase) * (t / dur) * 0.55
+    elif "bass" in low or "impact" in low or "hit" in low:
+        freq = 110.0 * np.exp(-4.0 * t) + 38.0
+        phase = 2.0 * np.pi * np.cumsum(freq) / sample_rate
+        sig = np.sin(phase) * np.exp(-3.2 * t) * 0.85
+    elif "heartbeat" in low:
+        beat = (np.sin(2.0 * np.pi * 58.0 * t) * np.exp(-14.0 * (t % 0.85))) + (
+            np.sin(2.0 * np.pi * 52.0 * t) * np.exp(-14.0 * ((t - 0.18) % 0.85))
+        )
+        sig = beat * 0.7
+    elif "bell" in low or "notification" in low or "success" in low or "countdown" in low:
+        sig = (np.sin(2.0 * np.pi * 880.0 * t) + 0.5 * np.sin(2.0 * np.pi * 1318.5 * t)) * np.exp(-4.2 * t) * 0.65
+    elif "error" in low or "scratch" in low:
+        freq = 320.0 - 200.0 * (t / dur)
+        phase = 2.0 * np.pi * np.cumsum(freq) / sample_rate
+        sig = np.sin(phase) * np.exp(-2.8 * t) * 0.6
+    elif "click" in low or "shutter" in low or "keyboard" in low or "footstep" in low:
+        pulses = np.zeros(n, dtype=np.float32)
+        step = max(1, int(sample_rate * 0.16))
+        for p in range(0, n, step):
+            w_end = min(n, p + 400)
+            pulses[p:w_end] = rng.normal(0.0, 0.5, size=w_end - p).astype(np.float32) * np.exp(-np.arange(w_end - p) / 90.0)
+        sig = pulses * 0.7
+    elif "applause" in low or "crowd" in low or "laugh" in low:
+        noise = rng.normal(0.0, 0.45, size=n).astype(np.float32)
+        mod = 0.65 + 0.35 * np.sin(2.0 * np.pi * 7.5 * t)
+        kernel = np.ones(6, dtype=np.float32) / 6.0
+        sig = np.convolve(noise, kernel, mode="same") * mod
     elif "boing" in low or "spring" in low or "cartoon" in low:
         freq = 280.0 + 180.0 * np.sin(2.0 * np.pi * 9.0 * t) * np.exp(-2.5 * t)
         phase = 2.0 * np.pi * np.cumsum(freq) / sample_rate
         sig = np.sin(phase) * np.exp(-2.2 * t) * 0.65
     else:
-        # Pop / comedic ding chime
         sig = (np.sin(2.0 * np.pi * 660.0 * t) + 0.5 * np.sin(2.0 * np.pi * 1320.0 * t)) * np.exp(-5.0 * t) * 0.6
 
     fade_n = min(n // 8, int(0.15 * sample_rate))

@@ -62,6 +62,8 @@ data class AppUiState(
     val referenceStyles: List<ReferenceStyleDto> = emptyList(),
     val generatedAssets: List<GeneratedAssetDto> = emptyList(),
     val exports: List<ExportDto> = emptyList(),
+    val youtubePackage: YouTubeContentPackageDto? = null,
+    val versionCompare: VersionCompareDto? = null,
     val capabilities: SystemCapabilitiesDto? = null,
     val isRecordingVoice: Boolean = false,
     val recordedVoiceFile: File? = null,
@@ -306,6 +308,8 @@ class AppViewModel @Inject constructor(
                         projectLicences = if (reset) emptyList() else old.projectLicences,
                         projectMedia = if (reset) emptyList() else old.projectMedia,
                         exports = if (reset) emptyList() else old.exports,
+                        youtubePackage = if (reset) null else old.youtubePackage,
+                        versionCompare = if (reset) null else old.versionCompare,
                         conversation = if (current) emptyList() else old.conversation,
                         voiceTranscriptDraft = if (current) "" else old.voiceTranscriptDraft,
                         statusBanner = if (historyOnly) "Chat history cleared" else "Deleted projects: ${ids.size}"
@@ -330,6 +334,9 @@ class AppViewModel @Inject constructor(
                 val licences = runCatching { api.listProjectLicences(projectId) }.getOrDefault(emptyList())
                 val conv = api.getConversation(projectId)
                 val exps = api.listProjectExports(projectId)
+                val ytPkg = if (p.activeVersionId != null || vers.isNotEmpty()) {
+                    runCatching { api.getYouTubeAssistant(projectId, p.activeVersionId) }.getOrNull()
+                } else null
                 val jobs = api.listJobs(projectId)
                 val active = jobs.firstOrNull { it.status == "queued" || it.status == "running" }
                 _state.update {
@@ -341,6 +348,8 @@ class AppViewModel @Inject constructor(
                         projectLicences = licences,
                         conversation = conv,
                         exports = exps,
+                        youtubePackage = ytPkg,
+                        versionCompare = null,
                         activeJob = active
                     )
                 }
@@ -362,6 +371,8 @@ class AppViewModel @Inject constructor(
         multiClipCount: Int? = null,
         internetOptions: InternetMediaOptions = InternetMediaOptions(),
         audioPreference: String = "follow_command",
+        editingStyle: String? = null,
+        generateYoutubePackage: Boolean = false,
         onStarted: (String) -> Unit
     ) {
         viewModelScope.launch {
@@ -420,7 +431,9 @@ class AppViewModel @Inject constructor(
                         autoSelectMedia = internetOptions.autoSelectMedia,
                         preserveOriginalVoice = internetOptions.preserveOriginalVoice,
                         autoSyncMedia = internetOptions.autoSyncMedia,
-                        audioPreference = audioPreference
+                        audioPreference = audioPreference,
+                        editingStyle = editingStyle,
+                        generateYoutubePackage = generateYoutubePackage
                     )
                 )
                 val firstJob = jobs.first()
@@ -542,7 +555,9 @@ class AppViewModel @Inject constructor(
                                         projectVersions = api.listVersions(projectId),
                                         projectLicences = runCatching { api.listProjectLicences(projectId) }.getOrDefault(emptyList()),
                                         conversation = api.getConversation(projectId),
-                                        exports = api.listProjectExports(projectId)
+                                        exports = api.listProjectExports(projectId),
+                                        youtubePackage = runCatching { api.getYouTubeAssistant(projectId) }.getOrNull(),
+                                        versionCompare = null
                                     )
                                 }
                             }
@@ -587,6 +602,87 @@ class AppViewModel @Inject constructor(
         }
     }
 
+    fun undoLastEdit() {
+        val pid = _state.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            runCatching { api.undoVersion(pid) }
+                .onSuccess {
+                    _state.update { it.copy(statusBanner = "Reverted to previous version.") }
+                    openProject(pid)
+                }
+                .onFailure { err -> _state.update { it.copy(errorBanner = err.message ?: "Nothing earlier to undo.") } }
+        }
+    }
+
+    fun redoLastEdit() {
+        val pid = _state.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            runCatching { api.redoVersion(pid) }
+                .onSuccess {
+                    _state.update { it.copy(statusBanner = "Restored next version.") }
+                    openProject(pid)
+                }
+                .onFailure { err -> _state.update { it.copy(errorBanner = err.message ?: "Nothing to redo.") } }
+        }
+    }
+
+    fun restoreOriginalMedia() {
+        val pid = _state.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            runCatching { api.restoreOriginalMedia(pid) }
+                .onSuccess {
+                    _state.update { it.copy(statusBanner = "Restored unedited original view.") }
+                    openProject(pid)
+                }
+                .onFailure { err -> _state.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
+    fun deleteVersion(versionId: String) {
+        val pid = _state.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            runCatching { api.deleteVersion(pid, versionId) }
+                .onSuccess {
+                    _state.update { it.copy(statusBanner = "Version deleted.", versionCompare = null) }
+                    openProject(pid)
+                }
+                .onFailure { err -> _state.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
+    fun compareVersions(versionAId: String, versionBId: String) {
+        val pid = _state.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            runCatching { api.compareVersions(pid, versionAId, versionBId) }
+                .onSuccess { cmp -> _state.update { it.copy(versionCompare = cmp) } }
+                .onFailure { err -> _state.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
+    fun duplicateActiveProject(onDuplicated: () -> Unit = {}) {
+        val pid = _state.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching { api.duplicateProject(pid) }
+                .onSuccess { copyProj ->
+                    refreshDashboard()
+                    _state.update { it.copy(isBusy = false, statusBanner = "Duplicated as '${copyProj.title}'") }
+                    openProject(copyProj.id)
+                    onDuplicated()
+                }
+                .onFailure { err -> _state.update { it.copy(isBusy = false, errorBanner = err.message) } }
+        }
+    }
+
+    fun fetchYouTubeAssistant(versionId: String? = null) {
+        val pid = _state.value.activeProject?.id ?: return
+        viewModelScope.launch {
+            runCatching { api.getYouTubeAssistant(pid, versionId) }
+                .onSuccess { pkg -> _state.update { it.copy(youtubePackage = pkg) } }
+                .onFailure { err -> _state.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
     fun startVoiceRecording() {
         val ok = voiceRecorder.startRecording()
         if (ok) {
@@ -617,12 +713,21 @@ class AppViewModel @Inject constructor(
         _state.update { it.copy(voiceTranscriptDraft = text) }
     }
 
-    fun createExport(versionId: String, resolution: String, fps: Int, format: String, quality: String, watermark: Boolean) {
+    fun createExport(
+        versionId: String,
+        resolution: String,
+        fps: Int,
+        format: String,
+        quality: String,
+        watermark: Boolean,
+        codec: String = "h264",
+        customBitrateKbps: Int? = null
+    ) {
         val pid = _state.value.activeProject?.id ?: return
         viewModelScope.launch {
             _state.update { it.copy(isBusy = true, errorBanner = null) }
             runCatching {
-                val exp = api.createExport(ExportRequestDto(versionId, resolution, fps, format, quality, watermark))
+                val exp = api.createExport(ExportRequestDto(versionId, resolution, fps, format, quality, codec, customBitrateKbps, watermark))
                 _state.update { it.copy(isBusy = false, statusBanner = "Export queued ($resolution ${format.uppercase()})") }
                 repeat(120) {
                     val refreshed = api.getExport(exp.id)

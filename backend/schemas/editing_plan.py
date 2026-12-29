@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Annotated, Literal, Union
+from typing import Annotated, Any, Literal, Union
 from pydantic import BaseModel, Field, model_validator
 
 
@@ -38,6 +38,9 @@ class VoicePreservationPolicy(BaseModel):
         "narrator_documentary",
         "narrator_funny",
     ] = "none"
+    wind_reduction: bool = False
+    hum_removal: bool = False
+    voice_isolation: bool = False
     bass_db: float = Field(default=0.0, ge=-12.0, le=12.0)
     mid_db: float = Field(default=0.0, ge=-12.0, le=12.0)
     treble_db: float = Field(default=0.0, ge=-12.0, le=12.0)
@@ -76,6 +79,8 @@ class TransformOperation(BaseModel):
     flip_vertical: bool = False
     smart_reframe_face_track: bool = False
     stabilize: bool = False
+    remove_black_borders: bool = False
+    crop_box_normalized: tuple[float, float, float, float] | None = None  # x, y, w, h in [0..1]
 
 
 class SpeedRampOperation(BaseModel):
@@ -104,19 +109,39 @@ class TransitionOperation(BaseModel):
     type: Literal["transition"] = "transition"
     style: Literal[
         "fade",
+        "fade_in",
+        "fade_out",
         "cross_dissolve",
+        "dip_to_black",
+        "dip_to_white",
         "zoom",
+        "smooth_zoom",
+        "slide",
         "slide_left",
         "slide_right",
+        "swipe",
+        "push",
         "wipe",
         "blur",
+        "motion_blur",
         "spin",
         "glitch",
         "flash",
+        "light_leak",
+        "film_burn",
+        "mask",
         "whip_pan",
+        "match_cut",
+        "jump_cut",
+        "seamless",
+        "speed_ramp",
+        "camera_move",
+        "l_cut",
+        "j_cut",
+        "audio_crossfade",
         "beat_sync",
     ] = "cross_dissolve"
-    duration_seconds: float = Field(default=0.5, ge=0.1, le=2.5)
+    duration_seconds: float = Field(default=0.5, ge=0.05, le=2.5)
     between_clip_index: int = Field(default=0, ge=0)
 
 
@@ -124,20 +149,38 @@ class ColorGradeOperation(BaseModel):
     type: Literal["color_grade"] = "color_grade"
     preset: Literal[
         "none",
+        "natural",
+        "cinematic",
         "cinematic_warm",
+        "warm",
         "cinematic_cool",
+        "cool",
+        "luxury",
+        "moody",
         "vibrant_social",
         "moody_contrast",
+        "dark_cinematic",
+        "documentary",
+        "bright_youtube",
         "clean_corporate",
+        "professional_corporate",
         "black_and_white",
+        "vintage",
         "vintage_film",
+        "film_look",
+        "teal_orange",
+        "travel",
+        "wedding",
+        "product_ad",
         "custom",
     ] = "cinematic_warm"
     brightness: float = Field(default=0.0, ge=-0.5, le=0.5)
     contrast: float = Field(default=1.0, ge=0.5, le=2.0)
     saturation: float = Field(default=1.0, ge=0.0, le=2.5)
+    vibrance: float = Field(default=0.0, ge=-1.0, le=1.0)
     gamma: float = Field(default=1.0, ge=0.5, le=2.0)
     temperature_shift: float = Field(default=0.0, ge=-1.0, le=1.0)
+    tint_shift: float = Field(default=0.0, ge=-0.5, le=0.5)
     vignette: float = Field(default=0.0, ge=0.0, le=1.0)
 
 
@@ -146,23 +189,37 @@ class VideoEnhancementOperation(BaseModel):
     denoise: bool = False
     sharpen: float = Field(default=0.0, ge=0.0, le=2.0)
     low_light_boost: bool = False
+    overexposed_recovery: bool = False
     deblur: bool = False
     background_blur: bool = False
     chroma_key_color: str | None = None
+    frame_interpolate_fps: float | None = Field(default=None, ge=24.0, le=60.0)
 
 
 class GenerateSubtitlesOperation(BaseModel):
     type: Literal["generate_subtitles"] = "generate_subtitles"
     language: str = Field(default="auto", max_length=16)
     translate_to: str | None = Field(default=None, max_length=16)
-    style: Literal["clean_modern", "karaoke_highlight", "word_pop", "minimal_cinema", "brand"] = "clean_modern"
+    style: Literal[
+        "clean_modern",
+        "karaoke_highlight",
+        "word_pop",
+        "minimal_cinema",
+        "brand",
+        "documentary",
+        "youtube_shorts",
+        "emoji_captions",
+        "important_only",
+    ] = "clean_modern"
     burn_in: bool = True
     position: Literal["auto_safe", "bottom", "top", "center_lower"] = "auto_safe"
     font_family: str = Field(default="Noto Sans", max_length=64)
     font_size: int = Field(default=44, ge=18, le=96)
     primary_color: str = Field(default="#FFFFFF", max_length=16)
-    highlight_color: str = Field(default="#A78BFA", max_length=16)
+    highlight_color: str = Field(default="#FACC15", max_length=16)
     outline_color: str = Field(default="#000000", max_length=16)
+    important_keywords: list[str] = Field(default_factory=list)
+    include_speaker_labels: bool = False
 
 
 class TextOverlayOperation(BaseModel):
@@ -236,11 +293,83 @@ class BrollOverlayOperation(BaseModel):
 
 class MemeEffectOperation(BaseModel):
     type: Literal["add_meme_effect"] = "add_meme_effect"
-    effect_type: Literal["reaction_sticker", "zoom_punch", "camera_shake", "dramatic_bw"] = "reaction_sticker"
+    effect_type: Literal["reaction_sticker", "zoom_punch", "camera_shake", "dramatic_bw", "freeze_reaction"] = "reaction_sticker"
     caption: str = Field(default="", max_length=100)
     sfx_query: str = Field(default="cartoon boing pop", max_length=100)
     at_seconds: float = Field(default=1.0, ge=0.0)
     duration_seconds: float = Field(default=1.4, ge=0.3, le=5.0)
+
+
+class MotionGraphicOperation(BaseModel):
+    type: Literal["motion_graphic"] = "motion_graphic"
+    graphic_kind: Literal[
+        "animated_title",
+        "lower_third",
+        "chapter_card",
+        "subscribe_cta",
+        "like_comment_share",
+        "bell_cta",
+        "end_screen",
+        "next_video_card",
+        "progress_bar",
+        "countdown_timer",
+        "number_counter",
+        "arrow_callout",
+        "highlight_circle",
+        "underline_highlight",
+        "bullet_list",
+        "quote_card",
+        "comparison_card",
+        "shortcut_badge",
+        "qr_card",
+        "infographic_chart",
+        "social_handle",
+        "location_date_badge",
+    ] = "animated_title"
+    title: str = Field(default="", max_length=160)
+    subtitle: str = Field(default="", max_length=200)
+    items: list[str] = Field(default_factory=list)
+    chart_values: list[float] = Field(default_factory=list)
+    url_for_qr: str | None = Field(default=None, max_length=512)
+    start_seconds: float = Field(default=0.3, ge=0.0)
+    end_seconds: float = Field(default=3.5, gt=0.1)
+    position: Literal["top_center", "center", "bottom_third", "top_left", "top_right", "bottom_left", "bottom_right", "full"] = "bottom_third"
+    accent_color: str = Field(default="#7C3AED", max_length=16)
+    animation: Literal["pop", "slide_left", "slide_up", "typewriter", "fade", "pulse"] = "slide_up"
+
+
+class CameraMotionOperation(BaseModel):
+    type: Literal["camera_motion"] = "camera_motion"
+    effect: Literal[
+        "slow_cinematic_zoom",
+        "dynamic_zoom",
+        "fast_punch_in",
+        "punch_out",
+        "handheld",
+        "dolly_zoom",
+        "pan_left",
+        "pan_right",
+        "focus_blur_bg",
+        "subject_center",
+        "cursor_zoom",
+    ] = "dynamic_zoom"
+    at_seconds: float = Field(default=0.5, ge=0.0)
+    duration_seconds: float = Field(default=2.0, ge=0.3, le=15.0)
+    intensity: float = Field(default=1.18, ge=1.02, le=1.8)
+    focus_x: float = Field(default=0.5, ge=0.05, le=0.95)
+    focus_y: float = Field(default=0.5, ge=0.05, le=0.95)
+
+
+class PrivacyBlurOperation(BaseModel):
+    type: Literal["privacy_blur"] = "privacy_blur"
+    mode: Literal["auto_faces", "sensitive_region", "background_blur", "background_replace"] = "sensitive_region"
+    box_x: float = Field(default=0.35, ge=0.0, le=0.95)
+    box_y: float = Field(default=0.35, ge=0.0, le=0.95)
+    box_w: float = Field(default=0.30, ge=0.05, le=1.0)
+    box_h: float = Field(default=0.20, ge=0.05, le=1.0)
+    start_seconds: float = Field(default=0.0, ge=0.0)
+    end_seconds: float | None = None
+    background_image_path: str | None = None
 
 
 class PictureInPictureOperation(BaseModel):
@@ -286,6 +415,9 @@ PlanOperation = Annotated[
         SoundEffectOperation,
         BrollOverlayOperation,
         MemeEffectOperation,
+        MotionGraphicOperation,
+        CameraMotionOperation,
+        PrivacyBlurOperation,
         PictureInPictureOperation,
         SplitScreenOperation,
         VoiceOverInsertOperation,
@@ -296,10 +428,11 @@ PlanOperation = Annotated[
 
 class ExportSpec(BaseModel):
     format: Literal["mp4", "mov", "webm", "mkv", "gif", "mp3", "wav", "aac"] = "mp4"
-    fps: float = Field(default=30.0, ge=15.0, le=60.0)
+    fps: float = Field(default=30.0, ge=0.0, le=60.0)  # 0.0 == preserve original FPS
     video_codec: Literal["libx264", "libx265", "libvpx-vp9", "prores", "gif"] = "libx264"
     audio_codec: Literal["aac", "libopus", "pcm_s16le", "libmp3lame"] = "aac"
     crf: int = Field(default=20, ge=12, le=35)
+    custom_bitrate_kbps: int | None = Field(default=None, ge=300, le=65000)
     audio_bitrate_kbps: int = Field(default=192, ge=64, le=320)
 
 
@@ -311,9 +444,10 @@ class EditingPlanSchema(BaseModel):
     instruction: str
     detected_language: str = Field(default="en")
     creative_style: str = Field(default="premium_cinematic")
+    editing_style: str = Field(default="auto_ai_director")
     target_platform: str = Field(default="instagram_reel")
-    target_duration_seconds: float | None = Field(default=None, ge=1.0, le=1800.0)
-    aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5", "4:3", "21:9", "custom"] = "9:16"
+    target_duration_seconds: float | None = Field(default=None, ge=1.0, le=3600.0)
+    aspect_ratio: Literal["9:16", "16:9", "1:1", "4:5", "4:3", "21:9", "original", "custom"] = "9:16"
     resolution: ResolutionSpec = Field(default_factory=lambda: ResolutionSpec(width=1080, height=1920, label="1080p"))
     preserve_original_media: bool = True
     preserve_original_voice: bool = True
@@ -321,6 +455,10 @@ class EditingPlanSchema(BaseModel):
     strict_cc0_only: bool = True
     auto_select_media: bool = True
     auto_sync_media: bool = True
+    youtube_mode: bool = False
+    filler_removal_enabled: bool = False
+    retention_applied: bool = False
+    chapters: list[dict[str, Any]] = Field(default_factory=list)
     requested_operations_tags: list[str] = Field(default_factory=list)
     voice_policy: VoicePreservationPolicy = Field(default_factory=VoicePreservationPolicy)
     operations: list[PlanOperation] = Field(min_length=1, max_length=120)

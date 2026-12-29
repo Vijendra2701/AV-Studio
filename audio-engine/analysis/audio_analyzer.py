@@ -97,6 +97,8 @@ def analyze_audio_stream(
     beat_timestamps: list[float] = []
     noise_floor_db = -60.0
     speech_detected = mean_db > -50.0
+    wind_detected = False
+    hum_detected = False
 
     if wav_path.is_file() and wav_path.stat().st_size > 1024:
         try:
@@ -110,6 +112,15 @@ def analyze_audio_stream(
                 rms_db = 20.0 * np.log10(rms + 1e-8)
                 noise_floor_db = round(float(np.percentile(rms_db, 15)), 2)
                 speech_detected = float(np.percentile(rms_db, 85)) > -38.0
+
+                # Sub-120 Hz rumble & 50/60 Hz hum spectrum diagnostics
+                spec = np.abs(np.fft.rfft(samples[: min(len(samples), 32000)]))
+                freqs = np.fft.rfftfreq(min(len(samples), 32000), 1.0 / 16000.0)
+                tot_e = float(np.sum(spec) + 1e-8)
+                low_e = float(np.sum(spec[(freqs >= 15) & (freqs <= 110)])) / tot_e
+                hum_e = float(np.sum(spec[((freqs >= 48) & (freqs <= 52)) | ((freqs >= 58) & (freqs <= 62))])) / tot_e
+                wind_detected = low_e > 0.24
+                hum_detected = hum_e > 0.08
 
                 # Energy flux peak detection for beat-sync transitions
                 flux = np.diff(rms, prepend=rms[0])
@@ -135,9 +146,91 @@ def analyze_audio_stream(
         "noise_floor_db": noise_floor_db,
         "clipping_detected": max_db >= -0.2,
         "high_noise_floor": noise_floor_db > -36.0 and speech_detected,
+        "wind_detected": wind_detected,
+        "hum_detected": hum_detected,
         "low_volume": mean_db < -30.0 and speech_detected,
         "beat_timestamps": beat_timestamps[:120],
     }
+
+
+FILLER_WORDS = frozenset({"um", "uh", "uhh", "umm", "ah", "ahh", "er", "erm", "hmm", "hmmm"})
+
+
+def detect_filler_and_repeat_spans(transcript_dicts: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Identify standalone hesitation fillers ('um', 'uh', 'ah') and consecutive repeated phrases
+    using real word/segment timestamps so meaningful dialogue is never deleted.
+    """
+    filler_spans: list[dict[str, float | str]] = []
+    repeat_spans: list[dict[str, float | str]] = []
+    prev_clean_norm = ""
+
+    for seg in transcript_dicts:
+        words = seg.get("words") or []
+        for w in words:
+            tok = re.sub(r"[^a-zA-Z]", "", str(w.get("word") or "")).lower()
+            if tok in FILLER_WORDS:
+                st = float(w.get("start") or 0.0)
+                en = float(w.get("end") or st)
+                if 0.08 <= en - st <= 1.2:
+                    filler_spans.append({"start": round(st, 3), "end": round(en, 3), "word": tok})
+
+        norm = " ".join(re.findall(r"[a-z0-9]+", str(seg.get("text") or "").lower()))
+        if norm and norm == prev_clean_norm and len(norm.split()) >= 2:
+            st = float(seg.get("start") or 0.0)
+            en = float(seg.get("end") or st)
+            if en > st + 0.25:
+                repeat_spans.append({"start": round(st, 3), "end": round(en, 3), "text": seg.get("text", "")})
+        if norm:
+            prev_clean_norm = norm
+
+    return {"filler_spans": filler_spans, "repeat_spans": repeat_spans}
+
+
+def compute_clean_speech_spans(
+    total_duration: float,
+    silence_spans: list[dict[str, float]],
+    cut_spans: list[dict[str, Any]] | None = None,
+    min_keep_dur: float = 0.65,
+) -> list[tuple[float, float]]:
+    """Subtract verified pauses/fillers/repeats from timeline cleanly without clipping speech edges."""
+    if total_duration <= 0.4:
+        return [(0.0, max(0.4, total_duration))]
+
+    removals: list[tuple[float, float]] = []
+    for sp in silence_spans:
+        st = float(sp.get("start") or 0.0)
+        en = float(sp.get("end") or st)
+        if en - st >= 0.85:
+            # Leave 0.12s breathing margin around real speech
+            removals.append((round(st + 0.12, 3), round(en - 0.12, 3)))
+    for sp in cut_spans or []:
+        st = float(sp.get("start") or 0.0)
+        en = float(sp.get("end") or st)
+        if en - st >= 0.12:
+            removals.append((round(st, 3), round(en, 3)))
+
+    removals = sorted((a, b) for a, b in removals if b > a)
+    if not removals:
+        return [(0.0, round(total_duration, 3))]
+
+    merged: list[list[float]] = []
+    for a, b in removals:
+        if not merged or a > merged[-1][1] + 0.05:
+            merged.append([max(0.0, a), min(total_duration, b)])
+        else:
+            merged[-1][1] = max(merged[-1][1], min(total_duration, b))
+
+    keeps: list[tuple[float, float]] = []
+    cursor = 0.0
+    for rs, re_t in merged:
+        if rs - cursor >= min_keep_dur:
+            keeps.append((round(cursor, 3), round(rs, 3)))
+        cursor = max(cursor, re_t)
+    if total_duration - cursor >= min_keep_dur:
+        keeps.append((round(cursor, 3), round(total_duration, 3)))
+
+    return keeps or [(0.0, round(total_duration, 3))]
 
 
 def transcribe_audio_if_available(

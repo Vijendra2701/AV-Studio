@@ -11,13 +11,29 @@ from av_backend.schemas.editing_plan import (
 
 COLOR_PRESET_PARAMS: dict[str, dict[str, float]] = {
     "none": {"brightness": 0.0, "contrast": 1.0, "saturation": 1.0, "gamma": 1.0, "temp": 0.0, "vignette": 0.0},
+    "natural": {"brightness": 0.01, "contrast": 1.04, "saturation": 1.05, "gamma": 1.0, "temp": 0.02, "vignette": 0.0},
+    "cinematic": {"brightness": 0.01, "contrast": 1.14, "saturation": 1.10, "gamma": 0.96, "temp": 0.10, "vignette": 0.28},
     "cinematic_warm": {"brightness": 0.02, "contrast": 1.12, "saturation": 1.12, "gamma": 0.96, "temp": 0.14, "vignette": 0.25},
+    "warm": {"brightness": 0.02, "contrast": 1.06, "saturation": 1.12, "gamma": 1.02, "temp": 0.18, "vignette": 0.10},
     "cinematic_cool": {"brightness": 0.0, "contrast": 1.14, "saturation": 0.95, "gamma": 0.98, "temp": -0.15, "vignette": 0.25},
+    "cool": {"brightness": 0.0, "contrast": 1.06, "saturation": 0.98, "gamma": 1.0, "temp": -0.16, "vignette": 0.10},
+    "luxury": {"brightness": -0.02, "contrast": 1.18, "saturation": 0.96, "gamma": 0.94, "temp": 0.08, "vignette": 0.35},
+    "moody": {"brightness": -0.04, "contrast": 1.22, "saturation": 0.86, "gamma": 0.92, "temp": -0.06, "vignette": 0.42},
     "vibrant_social": {"brightness": 0.04, "contrast": 1.10, "saturation": 1.28, "gamma": 1.02, "temp": 0.05, "vignette": 0.0},
+    "bright_youtube": {"brightness": 0.05, "contrast": 1.08, "saturation": 1.18, "gamma": 1.04, "temp": 0.04, "vignette": 0.0},
     "moody_contrast": {"brightness": -0.05, "contrast": 1.25, "saturation": 0.85, "gamma": 0.90, "temp": -0.05, "vignette": 0.45},
+    "dark_cinematic": {"brightness": -0.07, "contrast": 1.28, "saturation": 0.84, "gamma": 0.88, "temp": -0.08, "vignette": 0.52},
+    "documentary": {"brightness": 0.01, "contrast": 1.10, "saturation": 0.92, "gamma": 0.98, "temp": -0.03, "vignette": 0.15},
     "clean_corporate": {"brightness": 0.03, "contrast": 1.05, "saturation": 1.04, "gamma": 1.0, "temp": 0.02, "vignette": 0.0},
+    "professional_corporate": {"brightness": 0.03, "contrast": 1.07, "saturation": 1.04, "gamma": 1.0, "temp": 0.02, "vignette": 0.0},
     "black_and_white": {"brightness": 0.01, "contrast": 1.18, "saturation": 0.0, "gamma": 0.98, "temp": 0.0, "vignette": 0.2},
+    "vintage": {"brightness": 0.02, "contrast": 1.05, "saturation": 0.84, "gamma": 1.08, "temp": 0.20, "vignette": 0.32},
     "vintage_film": {"brightness": 0.02, "contrast": 1.06, "saturation": 0.82, "gamma": 1.08, "temp": 0.22, "vignette": 0.35},
+    "film_look": {"brightness": 0.0, "contrast": 1.15, "saturation": 0.90, "gamma": 0.96, "temp": 0.10, "vignette": 0.30},
+    "teal_orange": {"brightness": 0.0, "contrast": 1.16, "saturation": 1.14, "gamma": 0.97, "temp": 0.08, "vignette": 0.24},
+    "travel": {"brightness": 0.04, "contrast": 1.10, "saturation": 1.24, "gamma": 1.02, "temp": 0.10, "vignette": 0.12},
+    "wedding": {"brightness": 0.04, "contrast": 1.04, "saturation": 1.06, "gamma": 1.05, "temp": 0.14, "vignette": 0.15},
+    "product_ad": {"brightness": 0.03, "contrast": 1.14, "saturation": 1.16, "gamma": 1.0, "temp": 0.03, "vignette": 0.10},
 }
 
 
@@ -62,8 +78,15 @@ def build_scale_pad_or_reframe(
     return filters
 
 
-def build_transform_filters(op: TransformOperation) -> list[str]:
+def build_transform_filters(op: TransformOperation, src_w: int | None = None, src_h: int | None = None) -> list[str]:
     filters: list[str] = []
+    if op.crop_box_normalized and src_w and src_h:
+        bx, by, bw, bh = op.crop_box_normalized
+        cw = max(32, int(round(src_w * max(0.1, min(1.0, bw))) // 2 * 2))
+        ch = max(32, int(round(src_h * max(0.1, min(1.0, bh))) // 2 * 2))
+        cx = max(0, min(src_w - cw, int(round(src_w * bx))))
+        cy = max(0, min(src_h - ch, int(round(src_h * by))))
+        filters.append(f"crop={cw}:{ch}:{cx}:{cy}")
     if op.rotate_degrees == 90:
         filters.append("transpose=1")
     elif op.rotate_degrees == 180:
@@ -92,7 +115,7 @@ def build_color_grade_filters(op: ColorGradeOperation) -> list[str]:
     else:
         brightness = max(-0.5, min(0.5, base["brightness"] + op.brightness))
         contrast = max(0.5, min(2.0, base["contrast"] * op.contrast))
-        saturation = max(0.0, min(2.5, base["saturation"] * op.saturation))
+        saturation = max(0.0, min(2.5, base["saturation"] * op.saturation * (1.0 + op.vibrance * 0.25)))
         gamma = max(0.5, min(2.0, base["gamma"] * op.gamma))
         temp = max(-1.0, min(1.0, base["temp"] + op.temperature_shift))
         vignette = max(0.0, min(1.0, max(base["vignette"], op.vignette)))
@@ -100,10 +123,14 @@ def build_color_grade_filters(op: ColorGradeOperation) -> list[str]:
     filters: list[str] = [
         f"eq=brightness={brightness:.3f}:contrast={contrast:.3f}:saturation={saturation:.3f}:gamma={gamma:.3f}"
     ]
-    if abs(temp) > 0.02:
+    if abs(temp) > 0.02 or abs(op.tint_shift) > 0.02:
         rs = max(-0.4, min(0.4, temp * 0.25))
         bs = max(-0.4, min(0.4, -temp * 0.25))
-        filters.append(f"colorbalance=rs={rs:.3f}:bs={bs:.3f}:rm={rs * 0.6:.3f}:bm={bs * 0.6:.3f}")
+        gs = max(-0.3, min(0.3, -op.tint_shift * 0.22))
+        if op.preset == "teal_orange":
+            filters.append("colorbalance=rs=-0.12:bs=0.14:rh=0.14:bh=-0.12")
+        else:
+            filters.append(f"colorbalance=rs={rs:.3f}:gs={gs:.3f}:bs={bs:.3f}:rm={rs * 0.6:.3f}:bm={bs * 0.6:.3f}")
     if vignette > 0.02:
         angle = 3.14159 / (3.0 + (1.0 - vignette) * 4.0)
         filters.append(f"vignette=angle={angle:.3f}")
@@ -116,12 +143,15 @@ def build_enhancement_filters(op: VideoEnhancementOperation) -> list[str]:
         filters.append("hqdn3d=2.0:1.5:3.0:2.5")
     if op.low_light_boost:
         filters.append("eq=brightness=0.08:gamma=1.22:contrast=1.06")
+    if op.overexposed_recovery:
+        filters.append("eq=brightness=-0.06:gamma=0.86:contrast=1.08")
     if op.sharpen > 0.01 or op.deblur:
         amt = max(op.sharpen, 0.7 if op.deblur else 0.0)
         filters.append(f"unsharp=5:5:{min(2.0, amt):.2f}:5:5:0.0")
     if op.background_blur:
-        # Subtle edge softening/portrait polish
         filters.append("boxblur=luma_radius=1:luma_power=1")
+    if op.frame_interpolate_fps and op.frame_interpolate_fps >= 24.0:
+        filters.append(f"minterpolate=fps={int(round(op.frame_interpolate_fps))}:mi_mode=blend")
     return filters
 
 

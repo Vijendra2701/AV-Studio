@@ -62,10 +62,18 @@ async def _run_export_job(db, job: ProcessingJob) -> None:
     await db.commit()
 
     plan = EditingPlanSchema.model_validate(plan_row.plan_json)
-    plan.resolution = resolve_dimensions(plan.aspect_ratio, exp_row.resolution_label)
+    plan.resolution = resolve_dimensions(plan.aspect_ratio, exp_row.resolution_label, source_w=version.width or 1080, source_h=version.height or 1920)
     crf_map = {"standard": 23, "high": 18, "ultra": 15}
     crf = crf_map.get(payload.get("quality", "high"), 18)
-    vcodec = "libvpx-vp9" if exp_row.output_format == "webm" else ("gif" if exp_row.output_format == "gif" else "libx264")
+    codec_pref = payload.get("codec", "h264")
+    if exp_row.output_format == "webm":
+        vcodec = "libvpx-vp9"
+    elif exp_row.output_format == "gif":
+        vcodec = "gif"
+    elif codec_pref == "h265" and exp_row.output_format in {"mp4", "mov", "mkv"}:
+        vcodec = "libx265"
+    else:
+        vcodec = "libx264"
     acodec = "libopus" if exp_row.output_format == "webm" else ("pcm_s16le" if exp_row.output_format == "wav" else ("libmp3lame" if exp_row.output_format == "mp3" else "aac"))
     plan.export = ExportSpec(
         format=exp_row.output_format,
@@ -73,6 +81,7 @@ async def _run_export_job(db, job: ProcessingJob) -> None:
         video_codec=vcodec,
         audio_codec=acodec,
         crf=crf,
+        custom_bitrate_kbps=payload.get("custom_bitrate_kbps"),
     )
 
     media_rows = (

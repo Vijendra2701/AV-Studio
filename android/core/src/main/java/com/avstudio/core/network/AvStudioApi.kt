@@ -104,6 +104,37 @@ interface AvStudioApi {
         @Path("versionId") versionId: String
     ): ProjectDto
 
+    @POST("api/v1/projects/{projectId}/undo")
+    suspend fun undoVersion(@Path("projectId") projectId: String): ProjectDto
+
+    @POST("api/v1/projects/{projectId}/redo")
+    suspend fun redoVersion(@Path("projectId") projectId: String): ProjectDto
+
+    @POST("api/v1/projects/{projectId}/restore-original")
+    suspend fun restoreOriginalMedia(@Path("projectId") projectId: String): ProjectDto
+
+    @DELETE("api/v1/projects/{projectId}/versions/{versionId}")
+    suspend fun deleteVersion(
+        @Path("projectId") projectId: String,
+        @Path("versionId") versionId: String
+    ): kotlinx.serialization.json.JsonObject
+
+    @GET("api/v1/projects/{projectId}/versions/compare")
+    suspend fun compareVersions(
+        @Path("projectId") projectId: String,
+        @Query("version_a") versionA: String,
+        @Query("version_b") versionB: String
+    ): VersionCompareDto
+
+    @POST("api/v1/projects/{projectId}/duplicate")
+    suspend fun duplicateProject(@Path("projectId") projectId: String): ProjectDto
+
+    @GET("api/v1/projects/{projectId}/youtube-assistant")
+    suspend fun getYouTubeAssistant(
+        @Path("projectId") projectId: String,
+        @Query("version_id") versionId: String? = null
+    ): YouTubeContentPackageDto
+
     @POST("api/v1/projects/{projectId}/feedback")
     suspend fun submitFeedback(
         @Path("projectId") projectId: String,

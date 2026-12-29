@@ -103,8 +103,8 @@ class MainActivity : ComponentActivity() {
                             onStopVoiceRecord = { vm.stopVoiceRecordingAndTranscribe() },
                             onPlayVoicePreview = { state.recordedVoiceFile?.let { vm.voiceRecorder.playPreview(it) } },
                             onUpdateVoiceDraft = { vm.setVoiceTranscriptDraft(it) },
-                            onLaunchProject = { title, plat, ar, bp, items, instr, mode, count, inetOpts, audioPref ->
-                                vm.createAndStartAutonomousProject(title, plat, ar, bp, items, instr, mode, count, inetOpts, audioPref) {
+                            onLaunchProject = { title, plat, ar, bp, items, instr, mode, count, inetOpts, audioPref, style, genYt ->
+                                vm.createAndStartAutonomousProject(title, plat, ar, bp, items, instr, mode, count, inetOpts, audioPref, style, genYt) {
                                     nav.navigate("chat") { popUpTo("new_project") { inclusive = true } }
                                 }
                             }
@@ -131,6 +131,10 @@ class MainActivity : ComponentActivity() {
                             onOpenPreview = { nav.navigate("preview") },
                             onOpenExport = { nav.navigate("export") },
                             onRestoreVersion = { vid -> vm.restoreVersion(vid) },
+                            onUndo = { vm.undoLastEdit() },
+                            onRedo = { vm.redoLastEdit() },
+                            onRestoreOriginal = { vm.restoreOriginalMedia() },
+                            onDuplicateProject = { vm.duplicateActiveProject() },
                             onCancelJob = { vm.cancelActiveJob() },
                             onRetryJob = { vm.retryLastFailedInstruction() },
                             onStartVoiceRecord = { vm.startVoiceRecording() },
@@ -144,6 +148,9 @@ class MainActivity : ComponentActivity() {
                             onBack = { nav.popBackStack() },
                             onApprove = { vid -> vm.approveVersion(vid) },
                             onRequestChanges = { nav.popBackStack() },
+                            onCompareVersions = { va, vb -> vm.compareVersions(va, vb) },
+                            onDeleteVersion = { vid -> vm.deleteVersion(vid) },
+                            onRefreshYouTubeAssistant = { vm.fetchYouTubeAssistant() },
                             onExport = { nav.navigate("export") }
                         )
                     }
@@ -171,7 +178,9 @@ class MainActivity : ComponentActivity() {
                         ExportScreen(
                             state = state,
                             onBack = { nav.popBackStack() },
-                            onCreateExport = { vid, res, fps, fmt, qual, wm -> vm.createExport(vid, res, fps, fmt, qual, wm) },
+                            onCreateExport = { vid, res, fps, fmt, qual, wm, codec, bitrate ->
+                                vm.createExport(vid, res, fps, fmt, qual, wm, codec, bitrate)
+                            },
                             onSaveOrShare = { exp, share, cb -> vm.saveAndShareExport(exp, share, cb) }
                         )
                     }

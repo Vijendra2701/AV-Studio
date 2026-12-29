@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
+from pathlib import Path
+import shutil
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import delete, select
@@ -10,17 +14,22 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from av_ai.agents.command_understanding import detect_command_language
 from av_ai.agents.memory_agent import learn_from_approved_plan
+from av_ai.agents.youtube_assistant import generate_youtube_content_package
 from av_backend.api.deps import check_general_rate_limit, stream_file_with_range
 from av_backend.authentication.service import bearer_scheme, get_current_user, record_audit, resolve_media_user_id
+from av_backend.config import get_settings
 from av_backend.database.models import (
+    BrandProfile,
     SourceMedia, UploadSession, ExportFile,
     EditingPlan,
     Feedback,
     ProcessingJob,
     Project,
     ProjectConversation,
+    ProjectRevisionCursor,
     ProjectVersion,
     User,
+    YouTubeContentPackage,
     new_uuid,
 )
 from av_backend.database.session import get_db
@@ -33,6 +42,8 @@ from av_backend.schemas.api_models import (
     ProjectCreateRequest,
     ProjectResponse,
     ProjectVersionResponse,
+    VersionCompareResponse,
+    YouTubeContentPackageResponse,
 )
 from av_backend.schemas.editing_plan import EditingPlanSchema
 from av_backend.security.signing import build_signed_media_url, verify_media_signature
@@ -42,6 +53,7 @@ from av_backend.services.asset_manager import (
 )
 from av_backend.services.storage_service import StorageService
 from av_backend.workers.job_runner import job_coordinator
+from av_video.subtitles.subtitle_builder import SubtitleSegment
 
 router = APIRouter(prefix="/api/v1/projects", tags=["Projects"])
 
@@ -174,6 +186,7 @@ async def _remove_selected(db, user_id, ids, history_only):
         (SourceMedia, ("storage_key", "thumbnail_storage_key", "proxy_storage_key")),
         (ProjectVersion, ("output_storage_key", "preview_thumbnail_key", "subtitle_srt_key", "subtitle_vtt_key")),
         (ExportFile, ("storage_key",)),
+        (YouTubeContentPackage, ("thumbnail_storage_key",)),
     ):
         rows = (await db.scalars(select(model).where(
             model.project_id.in_(ids), model.user_id == user_id))).all()
@@ -280,6 +293,8 @@ async def start_autonomous_edit(
                 "preserve_original_voice": payload.preserve_original_voice,
                 "auto_sync_media": payload.auto_sync_media,
                 "audio_preference": payload.audio_preference,
+                "editing_style": payload.editing_style,
+                "generate_youtube_package": payload.generate_youtube_package,
             },
         )
         db.add(job)
@@ -345,6 +360,12 @@ async def restore_version(
     if not proj or not ver:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project or version not found.")
     proj.active_version_id = ver.id
+    cursor = await _ensure_revision_cursor(db, proj, user.id)
+    stack = list(cursor.undo_stack_json or [])
+    if not stack or stack[-1] != ver.id:
+        stack.append(ver.id)
+        cursor.undo_stack_json = stack[-40:]
+    cursor.redo_stack_json = []
     db.add(
         ProjectConversation(
             project_id=proj.id,
@@ -514,3 +535,513 @@ async def download_subtitles(
     path = StorageService().resolve_key(key)
     mime = "application/x-subrip" if fmt == "srt" else "text/vtt"
     return stream_file_with_range(request, path, mime, f"subtitles.{fmt}")
+
+
+async def _ensure_revision_cursor(db: AsyncSession, proj: Project, user_id: str) -> ProjectRevisionCursor:
+    cursor = await db.get(ProjectRevisionCursor, proj.id)
+    if cursor:
+        return cursor
+    versions = (
+        await db.scalars(
+            select(ProjectVersion.id)
+            .where(ProjectVersion.project_id == proj.id, ProjectVersion.user_id == user_id)
+            .order_by(ProjectVersion.version_number.asc())
+        )
+    ).all()
+    cursor = ProjectRevisionCursor(
+        project_id=proj.id,
+        user_id=user_id,
+        undo_stack_json=list(versions),
+        redo_stack_json=[],
+    )
+    db.add(cursor)
+    await db.flush()
+    return cursor
+
+
+@router.post("/{project_id}/undo", response_model=ProjectResponse)
+async def undo_project_version(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ProjectResponse:
+    proj = await db.scalar(select(Project).where(Project.id == project_id, Project.user_id == user.id))
+    if not proj:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+    cursor = await _ensure_revision_cursor(db, proj, user.id)
+    undo_stack = list(cursor.undo_stack_json or [])
+    redo_stack = list(cursor.redo_stack_json or [])
+    if len(undo_stack) <= 1:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="No earlier version available to undo.")
+    current_vid = undo_stack.pop()
+    target_ver = None
+    while undo_stack:
+        cand_id = undo_stack[-1]
+        cand = await db.scalar(
+            select(ProjectVersion).where(
+                ProjectVersion.id == cand_id, ProjectVersion.project_id == proj.id, ProjectVersion.user_id == user.id
+            )
+        )
+        if cand:
+            target_ver = cand
+            break
+        undo_stack.pop()
+    if not target_ver:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Previous version no longer exists.")
+
+    redo_stack.append(current_vid)
+    cursor.undo_stack_json = undo_stack
+    cursor.redo_stack_json = redo_stack[-40:]
+    proj.active_version_id = target_ver.id
+    db.add(
+        ProjectConversation(
+            project_id=proj.id,
+            user_id=user.id,
+            role="assistant",
+            message_text=f"Undid last change — active preview is now Version {target_ver.version_number}.",
+            version_id=target_ver.id,
+        )
+    )
+    await db.commit()
+    await db.refresh(proj)
+    return _to_project_response(proj)
+
+
+@router.post("/{project_id}/redo", response_model=ProjectResponse)
+async def redo_project_version(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ProjectResponse:
+    proj = await db.scalar(select(Project).where(Project.id == project_id, Project.user_id == user.id))
+    if not proj:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+    cursor = await _ensure_revision_cursor(db, proj, user.id)
+    undo_stack = list(cursor.undo_stack_json or [])
+    redo_stack = list(cursor.redo_stack_json or [])
+    target_ver = None
+    while redo_stack:
+        cand_id = redo_stack.pop()
+        cand = await db.scalar(
+            select(ProjectVersion).where(
+                ProjectVersion.id == cand_id, ProjectVersion.project_id == proj.id, ProjectVersion.user_id == user.id
+            )
+        )
+        if cand:
+            target_ver = cand
+            break
+    if not target_ver:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Nothing to redo.")
+
+    undo_stack.append(target_ver.id)
+    cursor.undo_stack_json = undo_stack[-40:]
+    cursor.redo_stack_json = redo_stack
+    proj.active_version_id = target_ver.id
+    db.add(
+        ProjectConversation(
+            project_id=proj.id,
+            user_id=user.id,
+            role="assistant",
+            message_text=f"Redid edit — active preview restored to Version {target_ver.version_number}.",
+            version_id=target_ver.id,
+        )
+    )
+    await db.commit()
+    await db.refresh(proj)
+    return _to_project_response(proj)
+
+
+@router.post("/{project_id}/restore-original", response_model=ProjectResponse)
+async def restore_original_media(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ProjectResponse:
+    proj = await db.scalar(select(Project).where(Project.id == project_id, Project.user_id == user.id))
+    if not proj:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+    cursor = await _ensure_revision_cursor(db, proj, user.id)
+    if proj.active_version_id:
+        redo = list(cursor.redo_stack_json or [])
+        if not redo or redo[-1] != proj.active_version_id:
+            redo.append(proj.active_version_id)
+        cursor.redo_stack_json = redo[-40:]
+    proj.active_version_id = None
+    proj.status = "draft"
+    db.add(
+        ProjectConversation(
+            project_id=proj.id,
+            user_id=user.id,
+            role="assistant",
+            message_text="Restored project to unedited original media. Next edit will start fresh from source footage.",
+        )
+    )
+    await db.commit()
+    await db.refresh(proj)
+    return _to_project_response(proj)
+
+
+@router.delete("/{project_id}/versions/{version_id}")
+async def delete_project_version(
+    project_id: str,
+    version_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    proj = await db.scalar(select(Project).where(Project.id == project_id, Project.user_id == user.id))
+    ver = await db.scalar(
+        select(ProjectVersion).where(
+            ProjectVersion.id == version_id, ProjectVersion.project_id == project_id, ProjectVersion.user_id == user.id
+        )
+    )
+    if not proj or not ver:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project or version not found.")
+
+    active_export = await db.scalar(
+        select(ExportFile.id).where(ExportFile.version_id == ver.id, ExportFile.status.in_(["queued", "running"])).limit(1)
+    )
+    if active_export:
+        raise HTTPException(status_code=409, detail="Wait for active export of this version to complete.")
+
+    keys: set[str] = set()
+    for field in ("output_storage_key", "preview_thumbnail_key", "subtitle_srt_key", "subtitle_vtt_key"):
+        val = getattr(ver, field)
+        if val and val.startswith(f"users/{user.id}/"):
+            keys.add(val)
+
+    yt_pkgs = (
+        await db.scalars(
+            select(YouTubeContentPackage).where(
+                YouTubeContentPackage.version_id == ver.id, YouTubeContentPackage.user_id == user.id
+            )
+        )
+    ).all()
+    for pkg in yt_pkgs:
+        if pkg.thumbnail_storage_key and pkg.thumbnail_storage_key.startswith(f"users/{user.id}/"):
+            keys.add(pkg.thumbnail_storage_key)
+
+    cursor = await db.get(ProjectRevisionCursor, proj.id)
+    if cursor:
+        cursor.undo_stack_json = [v for v in (cursor.undo_stack_json or []) if v != ver.id]
+        cursor.redo_stack_json = [v for v in (cursor.redo_stack_json or []) if v != ver.id]
+
+    if proj.active_version_id == ver.id:
+        fallback = await db.scalar(
+            select(ProjectVersion)
+            .where(ProjectVersion.project_id == proj.id, ProjectVersion.user_id == user.id, ProjectVersion.id != ver.id)
+            .order_by(ProjectVersion.version_number.desc())
+            .limit(1)
+        )
+        proj.active_version_id = fallback.id if fallback else None
+
+    await db.delete(ver)
+    await db.commit()
+    storage = StorageService()
+    for k in keys:
+        storage.delete_key(k)
+    return {"deleted": version_id, "active_version_id": proj.active_version_id}
+
+
+def _op_summary_tokens(plan_json: dict | None) -> Counter[str]:
+    if not plan_json:
+        return Counter()
+    tokens: list[str] = []
+    for op in plan_json.get("operations", []):
+        op_type = str(op.get("type", "op"))
+        detail = (
+            op.get("preset")
+            or op.get("style")
+            or op.get("graphic_kind")
+            or op.get("effect")
+            or op.get("query")
+            or op.get("keyword")
+            or op.get("role")
+            or ""
+        )
+        tokens.append(f"{op_type}:{detail}" if detail else op_type)
+    return Counter(tokens)
+
+
+@router.get("/{project_id}/versions/compare", response_model=VersionCompareResponse)
+async def compare_versions(
+    project_id: str,
+    version_a: str = Query(...),
+    version_b: str = Query(...),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> VersionCompareResponse:
+    ver_a = await db.scalar(
+        select(ProjectVersion).where(
+            ProjectVersion.id == version_a, ProjectVersion.project_id == project_id, ProjectVersion.user_id == user.id
+        )
+    )
+    ver_b = await db.scalar(
+        select(ProjectVersion).where(
+            ProjectVersion.id == version_b, ProjectVersion.project_id == project_id, ProjectVersion.user_id == user.id
+        )
+    )
+    if not ver_a or not ver_b:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Both versions must exist in this project.")
+
+    plan_a = await db.scalar(select(EditingPlan).where(EditingPlan.id == ver_a.plan_id))
+    plan_b = await db.scalar(select(EditingPlan).where(EditingPlan.id == ver_b.plan_id))
+    tok_a = _op_summary_tokens(plan_a.plan_json if plan_a else None)
+    tok_b = _op_summary_tokens(plan_b.plan_json if plan_b else None)
+
+    return VersionCompareResponse(
+        project_id=project_id,
+        version_a=ver_a.version_number,
+        version_b=ver_b.version_number,
+        duration_diff_seconds=round(ver_b.duration_seconds - ver_a.duration_seconds, 3),
+        resolution_a=f"{ver_a.width}x{ver_a.height}",
+        resolution_b=f"{ver_b.width}x{ver_b.height}",
+        operations_added=sorted((tok_b - tok_a).elements()),
+        operations_removed=sorted((tok_a - tok_b).elements()),
+        voice_preserved_a=ver_a.original_voice_preserved,
+        voice_preserved_b=ver_b.original_voice_preserved,
+        qa_passed_a=ver_a.qa_passed,
+        qa_passed_b=ver_b.qa_passed,
+    )
+
+
+@router.post("/{project_id}/duplicate", response_model=ProjectResponse, status_code=status.HTTP_201_CREATED)
+async def duplicate_project(
+    project_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> ProjectResponse:
+    proj = await db.scalar(select(Project).where(Project.id == project_id, Project.user_id == user.id))
+    if not proj:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+
+    storage = StorageService()
+    new_proj_id = new_uuid()
+    new_proj = Project(
+        id=new_proj_id,
+        user_id=user.id,
+        title=f"{proj.title} (Copy)"[:200],
+        description=proj.description,
+        status="draft",
+        target_platform=proj.target_platform,
+        aspect_ratio=proj.aspect_ratio,
+        brand_profile_id=proj.brand_profile_id,
+        reference_style_id=proj.reference_style_id,
+    )
+    db.add(new_proj)
+    await db.flush()
+
+    media_rows = (
+        await db.scalars(
+            select(SourceMedia)
+            .where(SourceMedia.project_id == proj.id, SourceMedia.user_id == user.id)
+            .order_by(SourceMedia.created_at.asc())
+        )
+    ).all()
+    for src in media_rows:
+        src_path = storage.resolve_key(src.storage_key)
+        if not src_path.is_file():
+            continue
+        new_media_id = new_uuid()
+        new_key, fsize, sha = storage.store_verified_file(
+            src_path, user.id, src.media_type, src.original_filename, new_media_id
+        )
+        new_thumb_key: str | None = None
+        if src.thumbnail_storage_key:
+            tp = storage.resolve_key(src.thumbnail_storage_key)
+            if tp.is_file():
+                new_thumb_key, _, _ = storage.store_verified_file(tp, user.id, "thumbnails", "thumb.jpg", new_media_id)
+
+        db.add(
+            SourceMedia(
+                id=new_media_id,
+                user_id=user.id,
+                project_id=new_proj_id,
+                media_type=src.media_type,
+                original_filename=src.original_filename,
+                mime_type=src.mime_type,
+                file_size_bytes=fsize,
+                sha256_checksum=sha,
+                storage_key=new_key,
+                thumbnail_storage_key=new_thumb_key,
+                duration_seconds=src.duration_seconds,
+                width=src.width,
+                height=src.height,
+                fps=src.fps,
+                has_audio=src.has_audio,
+                sample_rate=src.sample_rate,
+                channels=src.channels,
+                codec_name=src.codec_name,
+                metadata_json=dict(src.metadata_json or {}),
+                analysis_json=dict(src.analysis_json or {}),
+                analysis_status=src.analysis_status,
+                is_immutable=True,
+            )
+        )
+
+    await db.commit()
+    await db.refresh(new_proj)
+    return _to_project_response(new_proj)
+
+
+@router.get("/{project_id}/youtube-assistant", response_model=YouTubeContentPackageResponse)
+async def get_youtube_assistant_package(
+    project_id: str,
+    request: Request,
+    version_id: str | None = Query(default=None),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> YouTubeContentPackageResponse:
+    proj = await db.scalar(select(Project).where(Project.id == project_id, Project.user_id == user.id))
+    if not proj:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Project not found.")
+
+    target_vid = version_id or proj.active_version_id
+    pkg = None
+    if target_vid:
+        pkg = await db.scalar(
+            select(YouTubeContentPackage)
+            .where(
+                YouTubeContentPackage.project_id == proj.id,
+                YouTubeContentPackage.user_id == user.id,
+                YouTubeContentPackage.version_id == target_vid,
+            )
+            .order_by(YouTubeContentPackage.created_at.desc())
+        )
+    if not pkg:
+        pkg = await db.scalar(
+            select(YouTubeContentPackage)
+            .where(YouTubeContentPackage.project_id == proj.id, YouTubeContentPackage.user_id == user.id)
+            .order_by(YouTubeContentPackage.created_at.desc())
+        )
+
+    if not pkg:
+        # Lazily synthesize grounded YouTube metadata from the active rendered version
+        ver = await db.scalar(
+            select(ProjectVersion).where(
+                ProjectVersion.project_id == proj.id,
+                ProjectVersion.user_id == user.id,
+                *( [ProjectVersion.id == target_vid] if target_vid else [] ),
+            ).order_by(ProjectVersion.version_number.desc())
+        )
+        if not ver:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="Render a video version first to generate a YouTube Content Assistant package.",
+            )
+        storage = StorageService()
+        settings = get_settings()
+        ver_path = storage.resolve_key(ver.output_storage_key)
+        plan_row = await db.scalar(select(EditingPlan).where(EditingPlan.id == ver.plan_id))
+        chapters = list((plan_row.plan_json or {}).get("chapters", [])) if plan_row else []
+        instruction = plan_row.instruction_text if plan_row else (proj.description or proj.title)
+
+        media_rows = (
+            await db.scalars(select(SourceMedia).where(SourceMedia.project_id == proj.id, SourceMedia.user_id == user.id))
+        ).all()
+        segs = [
+            SubtitleSegment(start=float(ts.get("start", 0.0)), end=float(ts.get("end", 0.0)), text=str(ts.get("text", "")))
+            for m in media_rows
+            for ts in (m.analysis_json or {}).get("transcript", [])
+        ]
+        brand_dict = None
+        if proj.brand_profile_id:
+            bp = await db.scalar(select(BrandProfile).where(BrandProfile.id == proj.brand_profile_id, BrandProfile.user_id == user.id))
+            if bp:
+                brand_dict = {"name": bp.name, "website": bp.website, "accent_color": bp.accent_color}
+
+        work_dir = storage.resolve_key(f"users/{user.id}/work/yt_{ver.id}")
+        work_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            yt_data = generate_youtube_content_package(
+                project_title=proj.title,
+                instruction=instruction,
+                rendered_video_path=ver_path,
+                work_dir=work_dir,
+                duration_seconds=ver.duration_seconds,
+                chapters=chapters,
+                transcript_segments=segs,
+                brand_profile=brand_dict,
+                ffmpeg_bin=settings.ffmpeg_path,
+            )
+            yt_thumb_key = ver.preview_thumbnail_key
+            cand_thumb = yt_data.get("thumbnail_path")
+            if cand_thumb and Path(cand_thumb).is_file():
+                yt_thumb_key, _, _ = storage.store_verified_file(
+                    Path(cand_thumb), user.id, "yt_thumbnails", "yt_thumbnail.jpg", ver.id
+                )
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+        pkg = YouTubeContentPackage(
+            project_id=proj.id,
+            user_id=user.id,
+            version_id=ver.id,
+            titles_json=yt_data["titles"],
+            description=yt_data["description"],
+            seo_keywords_json=yt_data["seo_keywords"],
+            hashtags_json=yt_data["hashtags"],
+            chapters_json=yt_data["chapters"],
+            summary=yt_data["summary"],
+            transcript_text=yt_data["transcript_text"],
+            pinned_comment=yt_data["pinned_comment"],
+            thumbnail_text=yt_data["thumbnail_text"],
+            thumbnail_suggestions_json=yt_data["thumbnail_suggestions"],
+            thumbnail_storage_key=yt_thumb_key,
+            shorts_suggestions_json=yt_data["shorts_suggestions"],
+            social_captions_json=yt_data["social_captions"],
+        )
+        db.add(pkg)
+        await db.commit()
+        await db.refresh(pkg)
+
+    base = str(request.base_url).rstrip("/")
+    thumb_url = (
+        build_signed_media_url(
+            base, f"/api/v1/projects/{proj.id}/youtube-assistant/{pkg.id}/thumbnail", pkg.id, user.id
+        )
+        if pkg.thumbnail_storage_key
+        else None
+    )
+    return YouTubeContentPackageResponse(
+        id=pkg.id,
+        project_id=pkg.project_id,
+        version_id=pkg.version_id,
+        titles=pkg.titles_json,
+        description=pkg.description,
+        seo_keywords=pkg.seo_keywords_json,
+        hashtags=pkg.hashtags_json,
+        chapters=pkg.chapters_json,
+        summary=pkg.summary,
+        transcript_text=pkg.transcript_text,
+        pinned_comment=pkg.pinned_comment,
+        thumbnail_text=pkg.thumbnail_text,
+        thumbnail_suggestions=pkg.thumbnail_suggestions_json,
+        thumbnail_url=thumb_url,
+        shorts_suggestions=pkg.shorts_suggestions_json,
+        social_captions=pkg.social_captions_json,
+        created_at=pkg.created_at,
+    )
+
+
+@router.get("/{project_id}/youtube-assistant/{package_id}/thumbnail")
+async def get_youtube_package_thumbnail(
+    project_id: str,
+    package_id: str,
+    request: Request,
+    uid: str | None = Query(default=None),
+    exp: int | None = Query(default=None),
+    sig: str | None = Query(default=None),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
+    db: AsyncSession = Depends(get_db),
+):
+    user_id = await resolve_media_user_id(package_id, request, uid, exp, sig, credentials, db)
+    pkg = await db.scalar(
+        select(YouTubeContentPackage).where(
+            YouTubeContentPackage.id == package_id,
+            YouTubeContentPackage.project_id == project_id,
+            YouTubeContentPackage.user_id == user_id,
+        )
+    )
+    if not pkg or not pkg.thumbnail_storage_key:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Thumbnail not found.")
+    path = StorageService().resolve_key(pkg.thumbnail_storage_key)
+    return stream_file_with_range(request, path, "image/jpeg")

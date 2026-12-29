@@ -2,19 +2,23 @@
 
 from __future__ import annotations
 
-from typing import Any
+import re
 from pathlib import Path
-from av_backend.security.validation import sanitize_filename
+from typing import Any
 
 from av_ai.agents.broll_agent import extract_broll_cues
 from av_ai.agents.command_understanding import ParsedCommandIntent
 from av_ai.agents.creative_director import CreativeDirection, resolve_dimensions
 from av_ai.agents.meme_agent import plan_meme_operations
+from av_ai.agents.retention_agent import plan_retention_edits
 from av_ai.agents.sound_effect_agent import plan_sound_effect_operations
+from av_ai.agents.youtube_director import build_youtube_structure
+from av_audio.analysis.audio_analyzer import compute_clean_speech_spans, detect_filler_and_repeat_spans
 from av_audio.voice_preservation.guard import enforce_voice_preservation
 from av_backend.schemas.editing_plan import (
     BackgroundMusicOperation,
     BrollOverlayOperation,
+    CameraMotionOperation,
     ColorGradeOperation,
     EditingPlanSchema,
     ExportSpec,
@@ -22,6 +26,8 @@ from av_backend.schemas.editing_plan import (
     KeyframeAnimationOperation,
     LogoOverlayOperation,
     MemeEffectOperation,
+    MotionGraphicOperation,
+    PrivacyBlurOperation,
     SoundEffectOperation,
     TextOverlayOperation,
     TransformOperation,
@@ -30,6 +36,7 @@ from av_backend.schemas.editing_plan import (
     VideoEnhancementOperation,
     VoicePreservationPolicy,
 )
+from av_backend.security.validation import sanitize_filename
 
 
 def _select_highlight_clips(
@@ -52,6 +59,10 @@ def _select_highlight_clips(
             clips.append(TrimOperation(source_id=img["id"], start_seconds=0.0, end_seconds=round(per_img_dur, 2)))
         return clips
 
+    # Highlight clip selection with multi-clip offset & filler/silence trimming
+    clip_slot_m = re.search(r"#(\d+)\)\s*$", intent.raw_instruction)
+    clip_slot_idx = max(0, int(clip_slot_m.group(1)) - 1) if clip_slot_m else 0
+
     candidates: list[tuple[float, str, float, float]] = []
     for item in video_items:
         dur = float(item.get("duration_seconds") or 0.0)
@@ -60,8 +71,31 @@ def _select_highlight_clips(
         start_floor = min(max(0.0, intent.remove_first_seconds or 0.0), max(0.0, dur - 0.5))
         end_ceil = max(start_floor + 0.4, dur - (intent.remove_last_seconds or 0.0))
 
-        scenes = item.get("analysis_json", {}).get("scenes", [])
-        if scenes and len(scenes) > 1 and target_total:
+        analysis = item.get("analysis_json") or {}
+        if intent.remove_silence or intent.filler_removal_requested or intent.repeat_removal_requested:
+            audio_diag = analysis.get("audio") or {}
+            filler_info = detect_filler_and_repeat_spans(analysis.get("transcript") or [])
+            cuts: list[dict[str, Any]] = []
+            if intent.filler_removal_requested:
+                cuts.extend(filler_info["filler_spans"])
+            if intent.repeat_removal_requested:
+                cuts.extend(filler_info["repeat_spans"])
+            spans = compute_clean_speech_spans(
+                dur,
+                audio_diag.get("silence_spans") or [],
+                cut_spans=cuts,
+                min_keep_dur=0.55,
+            )
+            for sp_s, sp_e in spans:
+                s0 = max(start_floor, sp_s)
+                s1 = min(end_ceil, sp_e)
+                if s1 - s0 >= 0.45:
+                    candidates.append((0.9, item["id"], round(s0, 3), round(s1, 3)))
+            if candidates:
+                continue
+
+        scenes = analysis.get("scenes", [])
+        if scenes and len(scenes) > 1 and (target_total or clip_slot_idx > 0):
             for sc in scenes:
                 if sc.get("is_black_frame") or sc.get("is_duplicate"):
                     continue
@@ -76,6 +110,17 @@ def _select_highlight_clips(
         first = video_items[0]
         d = max(1.0, float(first.get("duration_seconds") or 5.0))
         candidates.append((0.5, first["id"], 0.0, d))
+
+    # Multi-clip deduplication: advance start window cleanly when generating multiple Shorts
+    if clip_slot_idx > 0 and len(candidates) > 1:
+        shifted = candidates[clip_slot_idx % len(candidates) :] + candidates[: clip_slot_idx % len(candidates)]
+        candidates = shifted
+    elif clip_slot_idx > 0 and len(candidates) == 1 and candidates[0][3] - candidates[0][2] >= 3.0:
+        sc, sid, s0, s1 = candidates[0]
+        span = s1 - s0
+        seg_len = min(span * 0.45, target_total or span * 0.45)
+        offset = min(span - seg_len, clip_slot_idx * seg_len * 0.8)
+        candidates = [(sc, sid, round(s0 + offset, 3), round(min(s1, s0 + offset + seg_len), 3))]
 
     # Rank scenes by highlight score, then preserve chronological order for selected clips
     if target_total and len(candidates) > 1:
@@ -307,18 +352,62 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
                 plan.voice_policy.pitch_semitones = intent.pitch_semitones
             if abs(intent.tempo_factor - 1.0) > 0.01:
                 plan.voice_policy.tempo_factor = intent.tempo_factor
+        if intent.revision_scope == "meme_remove" and intent.remove_meme_at_seconds is not None:
+            t_rm = intent.remove_meme_at_seconds
+            plan.operations = [
+                op for op in plan.operations
+                if not (isinstance(op, MemeEffectOperation) and abs(op.at_seconds - t_rm) <= 3.0)
+                and not (isinstance(op, SoundEffectOperation) and abs(op.start_seconds - t_rm) <= 3.0)
+            ]
+            return enforce_voice_preservation(plan), f"Removed meme effect around {t_rm:.1f}s while keeping all other edits unchanged."
+
+        if intent.revision_scope == "subtitles_only":
+            plan.operations = [op for op in plan.operations if not isinstance(op, GenerateSubtitlesOperation)]
+            plan.operations.append(
+                GenerateSubtitlesOperation(
+                    language=intent.subtitle_language or "auto",
+                    translate_to=intent.subtitle_translate_to,
+                    style=direction.subtitle_style if direction.subtitle_style in {"clean_modern", "karaoke_highlight", "word_pop", "minimal_cinema", "brand", "documentary", "youtube_shorts", "emoji_captions", "important_only"} else "clean_modern",
+                    highlight_color=intent.subtitle_highlight_color,
+                    important_keywords=intent.subtitle_keywords,
+                )
+            )
+            return enforce_voice_preservation(plan), "Updated subtitles while keeping video, audio, and effects unchanged."
+
         if intent.voice_clarity_boost:
             plan.voice_policy.voice_clarity_boost = True
             plan.voice_policy.eq_preset = intent.voice_eq_preset or "broadcast_pro"
         if intent.noise_reduction:
             plan.voice_policy.noise_reduction = True
+        if intent.wind_reduction:
+            plan.voice_policy.wind_reduction = True
+        if intent.hum_removal:
+            plan.voice_policy.hum_removal = True
+        if intent.voice_isolation:
+            plan.voice_policy.voice_isolation = True
         if intent.echo_reduction:
             plan.voice_policy.echo_reduction = True
+        if intent.make_intro_interesting:
+            plan.operations.append(
+                CameraMotionOperation(effect="fast_punch_in", at_seconds=1.2, duration_seconds=2.2, intensity=1.22)
+            )
+        if intent.logo_requested_position and brand_profile and brand_profile.get("logo_storage_key"):
+            plan.operations = [op for op in plan.operations if not isinstance(op, LogoOverlayOperation)]
+            plan.operations.append(
+                LogoOverlayOperation(
+                    asset_storage_key=brand_profile["logo_storage_key"],
+                    position=intent.logo_requested_position,  # type: ignore[arg-type]
+                    opacity=float(brand_profile.get("watermark_opacity", 0.85)),
+                )
+            )
         if intent.subtitles_requested and not any(isinstance(op, GenerateSubtitlesOperation) for op in plan.operations):
             plan.operations.append(
                 GenerateSubtitlesOperation(
                     language=intent.subtitle_language or "auto",
-                    style=direction.subtitle_style if direction.subtitle_style in {"clean_modern", "karaoke_highlight", "word_pop", "minimal_cinema", "brand"} else "clean_modern",
+                    translate_to=intent.subtitle_translate_to,
+                    style=direction.subtitle_style if direction.subtitle_style in {"clean_modern", "karaoke_highlight", "word_pop", "minimal_cinema", "brand", "documentary", "youtube_shorts", "emoji_captions", "important_only"} else "clean_modern",
+                    highlight_color=intent.subtitle_highlight_color,
+                    important_keywords=intent.subtitle_keywords,
                 )
             )
         if intent.color_preset:
@@ -333,21 +422,27 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
 
     # Fresh Autonomous Editing Plan Construction
     res_label = intent.export_resolution or "1080p"
-    resolution = resolve_dimensions(direction.aspect_ratio, res_label)
+    max_src_w = max((m.get("width") or 0 for m in media_items), default=1080)
+    max_src_h = max((m.get("height") or 0 for m in media_items), default=1920)
+    resolution = resolve_dimensions(direction.aspect_ratio, res_label, max_src_w, max_src_h)
 
-    # Check if native resolution of source should adjust upscaling tag
-    max_src_w = max((m.get("width") or 0 for m in media_items), default=0)
     if max_src_w and resolution.width > max_src_w:
         resolution.upscale_method = "lanczos"
 
     clips = _select_highlight_clips(media_items, intent, direction)
     operations: list[Any] = list(clips)
+    total_est = sum((c.end_seconds - c.start_seconds) / c.speed for c in clips) or 5.0
+    analyses = [m.get("analysis_json") or {} for m in media_items]
 
-    if direction.smart_reframe or direction.stabilize:
+    if direction.smart_reframe or direction.stabilize or intent.rotate_degrees or intent.flip_horizontal or intent.flip_vertical or intent.remove_black_borders:
         operations.append(
             TransformOperation(
+                rotate_degrees=intent.rotate_degrees if intent.rotate_degrees in {0, 90, 180, 270} else 0,
+                flip_horizontal=intent.flip_horizontal,
+                flip_vertical=intent.flip_vertical,
                 smart_reframe_face_track=direction.smart_reframe,
                 stabilize=direction.stabilize,
+                remove_black_borders=intent.remove_black_borders,
             )
         )
 
@@ -361,13 +456,14 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
                 )
             )
 
-    if direction.denoise_video or direction.low_light_boost or intent.background_blur:
+    if direction.denoise_video or direction.low_light_boost or intent.background_blur or intent.frame_interpolate_fps:
         operations.append(
             VideoEnhancementOperation(
                 denoise=direction.denoise_video,
                 sharpen=0.35 if direction.denoise_video else 0.0,
                 low_light_boost=direction.low_light_boost,
                 background_blur=intent.background_blur,
+                frame_interpolate_fps=intent.frame_interpolate_fps,
             )
         )
 
@@ -378,16 +474,44 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         operations.append(KeyframeAnimationOperation(effect="ken_burns_zoom_in"))
 
     if direction.use_subtitles:
-        brand_accent = (brand_profile or {}).get("accent_color", "#A78BFA")
+        brand_accent = intent.subtitle_highlight_color or (brand_profile or {}).get("accent_color", "#FACC15")
         brand_font = (brand_profile or {}).get("font_family", "Noto Sans")
         operations.append(
             GenerateSubtitlesOperation(
                 language=intent.subtitle_language or "auto",
-                style=direction.subtitle_style if direction.subtitle_style in {"clean_modern", "karaoke_highlight", "word_pop", "minimal_cinema", "brand"} else "clean_modern",
+                translate_to=intent.subtitle_translate_to,
+                style=direction.subtitle_style if direction.subtitle_style in {"clean_modern", "karaoke_highlight", "word_pop", "minimal_cinema", "brand", "documentary", "youtube_shorts", "emoji_captions", "important_only"} else "clean_modern",
                 font_family=brand_font,
                 highlight_color=brand_accent,
+                important_keywords=intent.subtitle_keywords,
+                include_speaker_labels=(direction.editing_style in {"podcast", "interview"}),
             )
         )
+
+    # YouTube Structure + Engagement + Chapters
+    style_prof = direction.style_profile
+    is_yt = bool(intent.youtube_mode or (style_prof and style_prof.enable_youtube_structure))
+    yt_struct = build_youtube_structure(
+        intent=intent,
+        media_analyses=analyses,
+        total_duration=total_est,
+        brand_profile=brand_profile,
+        youtube_mode=is_yt,
+    )
+    operations.extend(yt_struct.graphics)
+
+    # AI Audience Retention Editing
+    if style_prof:
+        ret_cams, ret_mgs, ret_sfx = plan_retention_edits(
+            style=style_prof,
+            media_analyses=analyses,
+            total_duration=total_est,
+            accent_color=(brand_profile or {}).get("accent_color", "#7C3AED"),
+            explicit_retention=intent.retention_requested,
+        )
+        operations.extend(ret_cams)
+        operations.extend(ret_mgs)
+        operations.extend(ret_sfx)
 
     if intent.intro_hook_text:
         operations.append(
@@ -401,7 +525,6 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         )
     if intent.cta_text or (brand_profile and brand_profile.get("tagline")):
         cta = intent.cta_text or brand_profile["tagline"]
-        total_est = sum(c.end_seconds - c.start_seconds for c in clips)
         if total_est > 4.0:
             operations.append(
                 TextOverlayOperation(
@@ -414,11 +537,11 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
                 )
             )
 
-    if brand_profile and brand_profile.get("logo_storage_key") and brand_profile.get("watermark_enabled"):
+    if brand_profile and brand_profile.get("logo_storage_key") and (brand_profile.get("watermark_enabled") or intent.logo_requested_position):
         operations.append(
             LogoOverlayOperation(
                 asset_storage_key=brand_profile["logo_storage_key"],
-                position=brand_profile.get("watermark_position", "top_right"),
+                position=intent.logo_requested_position or brand_profile.get("watermark_position", "top_right"),  # type: ignore[arg-type]
                 opacity=float(brand_profile.get("watermark_opacity", 0.75)),
             )
         )
@@ -430,7 +553,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
             BackgroundMusicOperation(
                 source="uploaded_audio",
                 source_id=uploaded_audio[0]["id"],
-                mood=direction.music_mood,
+                mood=direction.music_mood if direction.music_mood in {"cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing", "romantic", "sad", "happy", "motivational", "comedy"} else "cinematic",
                 volume=direction.music_volume,
                 duck_under_speech=True,
             )
@@ -439,7 +562,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         operations.append(
             BackgroundMusicOperation(
                 source="authorized_library",
-                mood=direction.music_mood,
+                mood=direction.music_mood if direction.music_mood in {"cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing", "romantic", "sad", "happy", "motivational", "comedy"} else "cinematic",
                 volume=direction.music_volume,
                 duck_under_speech=True,
             )
@@ -453,6 +576,9 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         tempo_factor=intent.tempo_factor,
         voice_clarity_boost=intent.voice_clarity_boost,
         noise_reduction=intent.noise_reduction,
+        wind_reduction=intent.wind_reduction,
+        hum_removal=intent.hum_removal,
+        voice_isolation=intent.voice_isolation,
         echo_reduction=intent.echo_reduction,
         eq_preset=intent.voice_eq_preset or "none",
         voice_style=intent.voice_style if intent.voice_style in {"none", "deeper", "higher", "female_style", "male_style", "cartoon", "robotic", "narrator_pro", "narrator_documentary", "narrator_funny"} else "none",
@@ -463,9 +589,10 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         instruction=intent.raw_instruction,
         detected_language=intent.detected_language,
         creative_style=direction.creative_style,
+        editing_style=direction.editing_style,
         target_platform=direction.target_platform,
         target_duration_seconds=intent.target_duration_seconds,
-        aspect_ratio=direction.aspect_ratio if direction.aspect_ratio in {"9:16", "16:9", "1:1", "4:5", "4:3", "21:9", "custom"} else "9:16",
+        aspect_ratio=direction.aspect_ratio if direction.aspect_ratio in {"9:16", "16:9", "1:1", "4:5", "4:3", "21:9", "original", "custom"} else "9:16",
         resolution=resolution,
         preserve_original_media=True,
         preserve_original_voice=True,
@@ -473,8 +600,12 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         strict_cc0_only=intent.strict_cc0_only,
         auto_select_media=intent.auto_select_media,
         auto_sync_media=intent.auto_sync_media,
+        youtube_mode=is_yt,
+        filler_removal_enabled=intent.filler_removal_requested,
+        retention_applied=bool(style_prof and style_prof.enable_retention_zooms) or intent.retention_requested,
+        chapters=yt_struct.chapters,
         voice_policy=voice_policy,
         operations=operations,
         export=ExportSpec(),
     )
-    return enforce_voice_preservation(plan), f"Created {direction.creative_style} {direction.aspect_ratio} edit plan."
+    return enforce_voice_preservation(plan), f"Created {direction.editing_style} {direction.aspect_ratio} edit plan."

@@ -147,7 +147,46 @@ data class EditInstructionDto(
     @SerialName("auto_select_media") val autoSelectMedia: Boolean = true,
     @SerialName("preserve_original_voice") val preserveOriginalVoice: Boolean = true,
     @SerialName("auto_sync_media") val autoSyncMedia: Boolean = true,
-    @SerialName("audio_preference") val audioPreference: String? = null
+    @SerialName("audio_preference") val audioPreference: String? = null,
+    @SerialName("editing_style") val editingStyle: String? = null,
+    @SerialName("generate_youtube_package") val generateYoutubePackage: Boolean = false
+)
+
+@Serializable
+data class YouTubeContentPackageDto(
+    val id: String,
+    @SerialName("project_id") val projectId: String,
+    @SerialName("version_id") val versionId: String,
+    val titles: List<String> = emptyList(),
+    val description: String = "",
+    @SerialName("seo_keywords") val seoKeywords: List<String> = emptyList(),
+    val hashtags: List<String> = emptyList(),
+    val chapters: List<JsonObject> = emptyList(),
+    val summary: String = "",
+    @SerialName("transcript_text") val transcriptText: String = "",
+    @SerialName("pinned_comment") val pinnedComment: String = "",
+    @SerialName("thumbnail_text") val thumbnailText: String = "",
+    @SerialName("thumbnail_suggestions") val thumbnailSuggestions: List<String> = emptyList(),
+    @SerialName("thumbnail_url") val thumbnailUrl: String? = null,
+    @SerialName("shorts_suggestions") val shortsSuggestions: List<JsonObject> = emptyList(),
+    @SerialName("social_captions") val socialCaptions: Map<String, String> = emptyMap(),
+    @SerialName("created_at") val createdAt: String = ""
+)
+
+@Serializable
+data class VersionCompareDto(
+    @SerialName("project_id") val projectId: String,
+    @SerialName("version_a") val versionA: Int,
+    @SerialName("version_b") val versionB: Int,
+    @SerialName("duration_diff_seconds") val durationDiffSeconds: Double,
+    @SerialName("resolution_a") val resolutionA: String,
+    @SerialName("resolution_b") val resolutionB: String,
+    @SerialName("operations_added") val operationsAdded: List<String> = emptyList(),
+    @SerialName("operations_removed") val operationsRemoved: List<String> = emptyList(),
+    @SerialName("voice_preserved_a") val voicePreservedA: Boolean,
+    @SerialName("voice_preserved_b") val voicePreservedB: Boolean,
+    @SerialName("qa_passed_a") val qaPassedA: Boolean,
+    @SerialName("qa_passed_b") val qaPassedB: Boolean
 )
 
 @Serializable
@@ -296,6 +335,8 @@ data class ExportRequestDto(
     val fps: Int = 30,
     val format: String = "mp4",
     val quality: String = "high",
+    val codec: String = "h264",
+    @SerialName("custom_bitrate_kbps") val customBitrateKbps: Int? = null,
     @SerialName("include_brand_watermark") val includeBrandWatermark: Boolean = false
 )
 
@@ -364,5 +405,8 @@ data class SystemCapabilitiesDto(
     @SerialName("cpu_cores") val cpuCores: Int,
     @SerialName("nvidia_gpu_available") val nvidiaGpuAvailable: Boolean,
     @SerialName("ffmpeg_available") val ffmpegAvailable: Boolean,
-    @SerialName("max_export_resolution") val maxExportResolution: String
+    @SerialName("max_export_resolution") val maxExportResolution: String,
+    @SerialName("h265_supported") val h265Supported: Boolean = false,
+    @SerialName("editing_styles_count") val editingStylesCount: Int = 30,
+    @SerialName("youtube_assistant_enabled") val youtubeAssistantEnabled: Boolean = true
 )

@@ -53,6 +53,7 @@ class ParsedCommandIntent:
     sfx_requested: bool = False
     sfx_queries: list[str] = field(default_factory=list)
     meme_requested: bool = False
+    remove_meme_at_seconds: float | None = None
     broll_requested: bool = False
     broll_keywords: list[str] = field(default_factory=list)
     internet_search_enabled: bool = True
@@ -61,6 +62,27 @@ class ParsedCommandIntent:
     auto_sync_media: bool = True
     audio_preference: str = "follow_command"
     voice_style: str = "none"
+    editing_style: str = "auto_ai_director"
+    youtube_mode: bool = False
+    generate_youtube_package: bool = False
+    retention_requested: bool = False
+    filler_removal_requested: bool = False
+    repeat_removal_requested: bool = False
+    remove_black_borders: bool = False
+    subtitle_translate_to: str | None = None
+    subtitle_highlight_color: str = "#FACC15"
+    subtitle_important_only: bool = False
+    subtitle_keywords: list[str] = field(default_factory=list)
+    transition_style: str | None = None
+    rotate_degrees: int = 0
+    flip_horizontal: bool = False
+    flip_vertical: bool = False
+    frame_interpolate_fps: float | None = None
+    wind_reduction: bool = False
+    hum_removal: bool = False
+    voice_isolation: bool = False
+    logo_requested_position: str | None = None
+    make_intro_interesting: bool = False
     preserve_original_voice: bool = True
     voice_modification_requested: bool = False
     restore_original_voice: bool = False
@@ -139,6 +161,8 @@ class CommandUnderstandingAgent:
         preserve_original_voice_default: bool = True,
         auto_sync_media: bool = True,
         audio_preference: str | None = None,
+        explicit_editing_style: str | None = None,
+        generate_youtube_package: bool = False,
     ) -> ParsedCommandIntent:
         safe_text = sanitize_untrusted_text(instruction, max_length=3500)
         low = safe_text.lower()
@@ -151,6 +175,8 @@ class CommandUnderstandingAgent:
             revision_scope="full",
             target_platform=explicit_platform,
             aspect_ratio=explicit_aspect_ratio,
+            editing_style=explicit_editing_style or "auto_ai_director",
+            generate_youtube_package=generate_youtube_package,
             internet_search_enabled=internet_search_enabled and not any(
                 k in low for k in ("offline only", "do not search internet", "no internet")
             ),
@@ -201,20 +227,77 @@ class CommandUnderstandingAgent:
         if m_rm_last:
             intent.remove_last_seconds = float(m_rm_last.group(1))
 
-        if any(k in low for k in ("intro shorter", "introduction shorter", "shorter intro", "intro chhota", "intro chota", "trim intro")):
-            intent.shorten_intro_seconds = 2.0
+        if any(k in low for k in ("intro shorter", "introduction shorter", "shorter intro", "intro chhota", "intro chota", "trim intro", "remove the intro", "remove intro")):
+            intent.shorten_intro_seconds = 3.0 if "remove" in low else 2.0
             intent.revision_scope = "intro_only"
 
-        # Style & color
+        if re.search(r"first\s+\d+\s*(?:seconds|s)\s+(?:more\s+)?interesting", low):
+            intent.make_intro_interesting = True
+            intent.retention_requested = True
+
+        # Editing style, YouTube mode & color
+        if intent.editing_style == "auto_ai_director":
+            for style_pats, sid in (
+                (("luxury ad", "luxury"), "luxury_ad"),
+                (("tech review", "gadget", "unboxing"), "tech_review"),
+                (("product review",), "product_review"),
+                (("podcast",), "podcast"),
+                (("interview",), "interview"),
+                (("documentary",), "documentary"),
+                (("tutorial", "screen recording", "step by step"), "tutorial"),
+                (("educational", "lecture"), "educational"),
+                (("talking head",), "talking_head"),
+                (("gaming", "gameplay"), "gaming"),
+                (("travel vlog",), "travel_vlog"),
+                (("daily vlog", "vlog"), "daily_vlog"),
+                (("real estate", "property"), "real_estate"),
+                (("business", "finance"), "business_finance"),
+                (("food", "cooking", "recipe"), "food_cooking"),
+                (("fitness", "workout"), "fitness"),
+                (("fashion",), "fashion"),
+                (("wedding",), "wedding"),
+                (("motivational",), "motivational"),
+                (("storytelling",), "storytelling"),
+                (("news",), "news"),
+                (("funny", "comedy", "meme"), "funny_meme"),
+                (("minimal",), "minimal_professional"),
+                (("professional youtube",), "professional_youtube"),
+            ):
+                if any(p in low for p in style_pats):
+                    intent.editing_style = sid
+                    break
+
+        if "youtube" in low and "short" not in low:
+            intent.youtube_mode = True
+            intent.generate_youtube_package = True
+        if intent.editing_style in {"professional_youtube", "educational", "documentary", "talking_head", "podcast", "interview", "gaming", "travel_vlog", "daily_vlog", "tech_review", "product_review", "storytelling", "tutorial", "real_estate", "business_finance"}:
+            intent.youtube_mode = True
+
         if any(k in low for k in ("cinematic", "cinamtic", "film", "movie", "सिनेमैटिक")):
             intent.creative_style = "premium_cinematic"
-            intent.color_preset = "cinematic_warm"
+            intent.color_preset = "dark_cinematic" if "dark" in low else ("film_look" if "film look" in low else "cinematic_warm")
+        elif "teal and orange" in low:
+            intent.color_preset = "teal_orange"
+        elif "bright youtube" in low:
+            intent.color_preset = "bright_youtube"
+        elif "luxury" in low:
+            intent.color_preset = "luxury"
+        elif "moody" in low:
+            intent.color_preset = "moody"
+        elif "documentary" in low:
+            intent.color_preset = "documentary"
+        elif "wedding" in low:
+            intent.color_preset = "wedding"
+        elif "natural" in low and "col" in low:
+            intent.color_preset = "natural"
+        elif "warm" in low and "col" in low:
+            intent.color_preset = "warm"
         elif any(k in low for k in ("product", "ad ", "advertisement", "commercial", "promo", "brand")):
             intent.creative_style = "product_commercial"
-            intent.color_preset = "vibrant_social"
+            intent.color_preset = "product_ad"
         elif any(k in low for k in ("corporate", "professional", "business", "recruitment")):
             intent.creative_style = "clean_corporate"
-            intent.color_preset = "clean_corporate"
+            intent.color_preset = "professional_corporate"
         elif any(k in low for k in ("vintage", "retro")):
             intent.color_preset = "vintage_film"
         elif any(k in low for k in ("black and white", "black & white", "monochrome", "b&w")):
@@ -226,13 +309,45 @@ class CommandUnderstandingAgent:
             intent.restore_previous_color = True
             intent.revision_scope = "color_restore"
 
+        # Transitions
+        for tok, tid in (
+            ("dip to black", "dip_to_black"), ("dip to white", "dip_to_white"),
+            ("whip pan", "whip_pan"), ("light leak", "light_leak"), ("film burn", "film_burn"),
+            ("motion blur", "motion_blur"), ("j-cut", "j_cut"), ("j cut", "j_cut"),
+            ("l-cut", "l_cut"), ("l cut", "l_cut"), ("glitch", "glitch"), ("spin", "spin"),
+            ("flash", "flash"), ("swipe", "swipe"), ("match cut", "match_cut"),
+            ("jump cut", "jump_cut"), ("cross dissolve", "cross_dissolve"), ("smooth zoom", "smooth_zoom"),
+        ):
+            if tok in low:
+                intent.transition_style = tid
+                break
+
         # Subtitles / Captions
         if any(k in low for k in ("subtitle", "subtitl", "caption", "captions", "सबटाइटल", "कैप्शन")):
             intent.subtitles_requested = True
-            if "karaoke" in low or "word" in low:
+            if has_existing_plan and any(p in low for p in ("only the subtitle", "only subtitle", "only caption", "change the subtitle")):
+                intent.revision_scope = "subtitles_only"
+            if "only during important" in low or "important statement" in low:
+                intent.subtitle_important_only = True
+                intent.subtitle_style = "important_only"
+            elif "emoji" in low:
+                intent.subtitle_style = "emoji_captions"
+            elif "youtube short" in low or "shorts caption" in low:
+                intent.subtitle_style = "youtube_shorts"
+            elif "documentary" in low:
+                intent.subtitle_style = "documentary"
+            elif "minimal" in low:
+                intent.subtitle_style = "minimal_cinema"
+            elif "karaoke" in low or "word" in low:
                 intent.subtitle_style = "karaoke_highlight"
             else:
                 intent.subtitle_style = "clean_modern"
+            for cname, chex in (("yellow", "#FACC15"), ("violet", "#A78BFA"), ("cyan", "#22D3EE"), ("green", "#4ADE80"), ("red", "#F87171")):
+                if cname in low:
+                    intent.subtitle_highlight_color = chex
+                    break
+            if "translate" in low and "hindi" in low:
+                intent.subtitle_translate_to = "hi"
             if "hindi" in low or DEVANAGARI_RE.search(safe_text):
                 intent.subtitle_language = "hi"
             elif "hinglish" in low:
@@ -282,12 +397,40 @@ class CommandUnderstandingAgent:
             intent.voice_eq_preset = "energetic_bright"
         if any(k in low for k in ("background noise", "remove noise", "noise hata", "denoise audio")):
             intent.noise_reduction = True
+        if any(k in low for k in ("wind noise", "wind reduction", "remove wind")):
+            intent.wind_reduction = True
+        if any(k in low for k in ("hum", "humming", "buzz")):
+            intent.hum_removal = True
+        if any(k in low for k in ("isolate voice", "voice isolation")):
+            intent.voice_isolation = True
         if any(k in low for k in ("remove echo", "echo")):
             intent.echo_reduction = True
 
         # Video enhancements & editing ops
-        if any(k in low for k in ("remove silence", "silence hata", "cut pauses", "long pauses")):
+        if any(k in low for k in ("remove silence", "silence hata", "cut pauses", "long pauses", "unnecessary pauses")):
             intent.remove_silence = True
+        if any(k in low for k in ("filler", "um", "uh", "ah", "mistakes")):
+            intent.filler_removal_requested = True
+            intent.remove_silence = True
+        if any(k in low for k in ("repeated sentence", "repeated scene", "duplicate scene")):
+            intent.repeat_removal_requested = True
+            intent.remove_repeats = True
+        if any(k in low for k in ("black border", "remove border", "black bars")):
+            intent.remove_black_borders = True
+        if any(k in low for k in ("retention", "engaging", "interesting", "hook", "pattern interrupt")):
+            intent.retention_requested = True
+        if "rotate 90" in low:
+            intent.rotate_degrees = 90
+        elif "rotate 180" in low:
+            intent.rotate_degrees = 180
+        elif "rotate 270" in low:
+            intent.rotate_degrees = 270
+        if "flip horizontal" in low or "mirror" in low:
+            intent.flip_horizontal = True
+        if "flip vertical" in low:
+            intent.flip_vertical = True
+        if "60 fps" in low or "60fps" in low or "smooth frame" in low:
+            intent.frame_interpolate_fps = 60.0
         if any(k in low for k in ("stabilize", "stabilise", "shaky", "shake")):
             intent.stabilize = True
         if any(k in low for k in ("background blur", "blur background", "portrait blur")):
@@ -302,6 +445,10 @@ class CommandUnderstandingAgent:
             intent.use_reference_style = True
         if any(k in low for k in ("brand", "logo", "brand colors", "brand colours")):
             intent.use_brand_kit = True
+            if "top-right" in low or "top right" in low:
+                intent.logo_requested_position = "top_right"
+            elif "top-left" in low or "top left" in low:
+                intent.logo_requested_position = "top_left"
 
         # Export resolution commands ("Export this in 4K")
         if "4k" in low or "2160" in low:
@@ -490,7 +637,17 @@ class CommandUnderstandingAgent:
             (r"\bthunder\b|\bstorm\b", "thunder sound effect"),
             (r"\bwind\b|\bhawa\b", "wind ambient sound"),
             (r"\bocean\b|\bsea waves\b", "ocean waves ambient"),
-            (r"\bapplause\b|\bclapping\b", "applause sound effect"),
+            (r"\bapplause\b|\bclapping\b|\bcheering\b", "applause sound effect"),
+            (r"\bwhoosh\b|\bswoosh\b", "whoosh transition"),
+            (r"\bshutter\b|\bcamera click\b", "camera shutter"),
+            (r"\btyping\b|\bkeyboard\b", "keyboard typing"),
+            (r"\bnotification\b|\bbell\b", "notification bell"),
+            (r"\bheartbeat\b", "heartbeat sound"),
+            (r"\bbass impact\b|\bcinematic impact\b|\bdramatic hit\b", "bass impact"),
+            (r"\brisers?\b|\bsuspense\b", "suspense riser"),
+            (r"\brecord scratch\b", "record scratch"),
+            (r"\btraffic\b", "traffic street sound"),
+            (r"\bfootstep", "footsteps sound"),
             (r"\breaction sound|\bfunny sound|\bsound effect|\bsfx\b", "cartoon pop boing"),
         ):
             if re.search(sfx_pat, words):
@@ -498,8 +655,12 @@ class CommandUnderstandingAgent:
                 if q_label not in intent.sfx_queries:
                     intent.sfx_queries.append(q_label)
 
-        # Meme & Comedy Extraction
-        if re.search(r"\b(meme|memes|funny|comedy|joke|laugh|lol|reaction clip|hilarious|mazak|hasna)\b", words):
+        # Meme & Comedy Extraction (including conversational meme removal)
+        rm_meme = re.search(r"(?:remove|delete)\s+(?:the\s+)?meme\s+(?:at\s+)?(\d+(?:\.\d+)?)\s*(?:s|sec|seconds)?", words)
+        if rm_meme and has_existing_plan:
+            intent.remove_meme_at_seconds = float(rm_meme.group(1))
+            intent.revision_scope = "meme_remove"
+        elif re.search(r"\b(meme|memes|funny|comedy|joke|laugh|lol|reaction clip|hilarious|mazak|hasna)\b", words):
             intent.meme_requested = True
             if "reaction sound" in words or not intent.sfx_queries:
                 intent.sfx_requested = True
@@ -507,9 +668,9 @@ class CommandUnderstandingAgent:
                     intent.sfx_queries.append("cartoon pop boing")
 
         # Speech-Matched B-Roll & Visuals Extraction
-        if re.search(r"\b(b-?roll|relevant image|relevant visual|images? according|matching my speech|background footage|cinematic background footage|stock footage|internet resource)\b", words):
+        if re.search(r"\b(b-?roll|more b-?roll|relevant image|relevant visual|images? according|matching my speech|background footage|cinematic background footage|stock footage|internet resource|visual explanation)\b", words):
             intent.broll_requested = True
-            for topic in ("mountain", "mountains", "technology", "business", "travel", "ocean", "nature", "city", "forest", "office", "fitness", "food", "sunset"):
+            for topic in ("money", "finance", "technology", "business", "travel", "process", "mountain", "mountains", "ocean", "nature", "city", "forest", "office", "fitness", "food", "sunset"):
                 if re.search(rf"\b{topic}\b", words) and topic not in intent.broll_keywords:
                     intent.broll_keywords.append(topic)
 

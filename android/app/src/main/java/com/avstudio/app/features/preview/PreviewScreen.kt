@@ -11,7 +11,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.window.Dialog
@@ -20,6 +23,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
+import coil.compose.AsyncImage
 import com.avstudio.app.AppUiState
 import com.avstudio.app.MediaLicencesCard
 import com.avstudio.core.ui.VioletAccent
@@ -33,9 +37,14 @@ fun PreviewScreen(
     onBack: () -> Unit,
     onApprove: (String) -> Unit,
     onRequestChanges: () -> Unit,
+    onCompareVersions: (String, String) -> Unit,
+    onDeleteVersion: (String) -> Unit,
+    onRefreshYouTubeAssistant: () -> Unit,
     onExport: () -> Unit
 ) {
     val context = LocalContext.current
+    val clipboard = LocalClipboardManager.current
+    var pendingDeleteVersionId by remember { mutableStateOf<String?>(null) }
     val activeVersion = state.projectVersions.firstOrNull { it.id == state.activeProject?.activeVersionId }
         ?: state.projectVersions.firstOrNull()
     val originalSource = state.projectMedia.firstOrNull { it.mediaType == "video" }
@@ -171,6 +180,84 @@ fun PreviewScreen(
                     }
                 }
 
+                val prevVer = state.projectVersions.firstOrNull { it.id != activeVersion.id }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    if (prevVer != null) {
+                        OutlinedButton(
+                            onClick = { onCompareVersions(prevVer.id, activeVersion.id) },
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.CompareArrows, null)
+                            Spacer(Modifier.width(6.dp))
+                            Text("Compare v${prevVer.versionNumber}")
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { pendingDeleteVersionId = activeVersion.id },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.DeleteOutline, null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("Delete v${activeVersion.versionNumber}")
+                    }
+                }
+
+                state.versionCompare?.let { cmp ->
+                    ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                        Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text("Comparison: v${cmp.versionA} → v${cmp.versionB}", style = MaterialTheme.typography.titleSmall)
+                            Text("Resolution: ${cmp.resolutionA} → ${cmp.resolutionB} • ΔDuration: ${String.format("%.2f", cmp.durationDiffSeconds)}s")
+                            if (cmp.operationsAdded.isNotEmpty()) {
+                                Text("Added: ${cmp.operationsAdded.take(8).joinToString(", ")}", color = VioletAccent, style = MaterialTheme.typography.bodySmall)
+                            }
+                            if (cmp.operationsRemoved.isNotEmpty()) {
+                                Text("Removed: ${cmp.operationsRemoved.take(8).joinToString(", ")}", style = MaterialTheme.typography.bodySmall)
+                            }
+                        }
+                    }
+                }
+
+                ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(16.dp)) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            Text("YouTube Content Assistant", style = MaterialTheme.typography.titleMedium)
+                            TextButton(onClick = onRefreshYouTubeAssistant) { Text(if (state.youtubePackage == null) "Generate" else "Refresh") }
+                        }
+                        val yt = state.youtubePackage
+                        if (yt == null) {
+                            Text("Tap Generate for SEO titles, chapter timestamps, hashtags, description & thumbnail.", style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            if (!yt.thumbnailUrl.isNullOrBlank()) {
+                                AsyncImage(
+                                    model = yt.thumbnailUrl,
+                                    contentDescription = "Generated YouTube Thumbnail",
+                                    modifier = Modifier.fillMaxWidth().height(160.dp),
+                                    contentScale = ContentScale.Crop
+                                )
+                            }
+                            if (yt.titles.isNotEmpty()) {
+                                Text("Suggested Title: ${yt.titles.first()}", style = MaterialTheme.typography.titleSmall)
+                            }
+                            if (yt.hashtags.isNotEmpty()) {
+                                Text(yt.hashtags.joinToString(" "), color = VioletAccent, style = MaterialTheme.typography.labelMedium)
+                            }
+                            if (yt.description.isNotBlank()) {
+                                Text(yt.description.take(260) + if (yt.description.length > 260) "..." else "", style = MaterialTheme.typography.bodySmall)
+                                OutlinedButton(onClick = {
+                                    clipboard.setText(AnnotatedString("${yt.titles.firstOrNull().orEmpty()}\n\n${yt.description}\n\n${yt.hashtags.joinToString(" ")}"))
+                                }) {
+                                    Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
+                                    Spacer(Modifier.width(6.dp))
+                                    Text("Copy Title & Description")
+                                }
+                            }
+                            if (yt.pinnedComment.isNotBlank()) {
+                                Text("Pinned Comment: ${yt.pinnedComment}", style = MaterialTheme.typography.labelSmall)
+                            }
+                        }
+                    }
+                }
+
                 Button(
                     onClick = onExport,
                     modifier = Modifier.fillMaxWidth().height(52.dp),
@@ -183,6 +270,21 @@ fun PreviewScreen(
                 }
             }
         }
+    }
+
+    pendingDeleteVersionId?.let { vidToDelete ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteVersionId = null },
+            title = { Text("Delete this rendered version?") },
+            text = { Text("Only this rendered version is removed; your original uploaded media and other versions remain safe.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    onDeleteVersion(vidToDelete)
+                    pendingDeleteVersionId = null
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { pendingDeleteVersionId = null }) { Text("Cancel") } }
+        )
     }
 
     if (fullscreen && !playbackUrl.isNullOrBlank()) {

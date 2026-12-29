@@ -16,9 +16,11 @@ from av_ai.agents.creative_director import direct_creative_plan
 from av_ai.agents.editing_planner import build_editing_plan
 from av_ai.agents.internet_search_agent import InternetSearchAgent
 from av_ai.agents.memory_agent import get_active_user_preferences
+from av_ai.agents.multicam_tutorial_agent import build_multicam_and_tutorial_plan
 from av_ai.agents.music_selection_agent import decide_music_selection
 from av_ai.agents.quality_agent import QualityAssuranceAgent
 from av_ai.agents.self_correction import apply_qa_self_correction
+from av_ai.agents.youtube_assistant import generate_youtube_content_package
 from av_ai.validation.plan_validator import validate_editing_plan
 from av_audio.analysis.audio_analyzer import analyze_audio_stream, transcribe_audio_if_available
 from av_audio.enhancement.audio_enhancer import build_voice_audio_filter_chain
@@ -32,16 +34,21 @@ from av_backend.database.models import (
     ProcessingJob,
     Project,
     ProjectConversation,
+    ProjectRevisionCursor,
     ProjectVersion,
     ReferenceStyleProfile,
     SourceMedia,
+    YouTubeContentPackage,
     new_uuid,
 )
 from av_backend.schemas.editing_plan import (
     BackgroundMusicOperation,
     BrollOverlayOperation,
+    CameraMotionOperation,
     EditingPlanSchema,
     GenerateSubtitlesOperation,
+    MotionGraphicOperation,
+    PrivacyBlurOperation,
     SoundEffectOperation,
     TrimOperation,
 )
@@ -201,6 +208,8 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
             preserve_original_voice_default=bool(payload.get("preserve_original_voice", True)),
             auto_sync_media=bool(payload.get("auto_sync_media", True)),
             audio_preference=payload.get("audio_preference"),
+            explicit_editing_style=payload.get("editing_style") or None,
+            generate_youtube_package=bool(payload.get("generate_youtube_package", False)),
         )
 
         if intent.use_cloud_track or (intent.music_action == "add" and not intent.track_name
@@ -311,6 +320,30 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
             prior_plan=prior_plan_obj,
             ancestor_plan=ancestor_plan_obj,
         )
+
+        # Apply multi-cam podcast sync, screen-recording cursor/shortcut guides, and privacy blurs when applicable
+        if not intent.is_revision or intent.revision_scope == "full":
+            video_items_mc = [m for m in media_dicts if m["media_type"] == "video"]
+            total_plan_dur = sum(
+                (t.end_seconds - t.start_seconds) / t.speed
+                for t in plan.operations
+                if isinstance(t, TrimOperation)
+            ) or max(owned_durations.values(), default=10.0)
+            mc_res = build_multicam_and_tutorial_plan(
+                video_items=video_items_mc,
+                source_paths=source_paths,
+                work_dir=work_dir,
+                instruction=instruction_text,
+                total_duration=total_plan_dur,
+                ffmpeg_bin=settings.ffmpeg_path,
+            )
+            if mc_res.split_screen and not any(op.type == "split_screen" for op in plan.operations):
+                plan.operations.append(mc_res.split_screen)
+            plan.operations.extend(mc_res.camera_ops)
+            plan.operations.extend(mc_res.graphics)
+            plan.operations.extend(mc_res.privacy_blurs)
+            if mc_res.sync_offset_seconds is not None:
+                change_summary += f" Multi-cam audio sync offset: {mc_res.sync_offset_seconds:+.2f}s."
 
         ok, val_errors, plan = validate_editing_plan(plan, owned_durations)
         if not ok:
@@ -570,6 +603,65 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
         await db.flush()
         project.active_version_id = version.id
         project.status = "completed"
+
+        # Update Undo / Redo revision cursor stack
+        cursor = await db.get(ProjectRevisionCursor, project.id)
+        if not cursor:
+            cursor = ProjectRevisionCursor(
+                project_id=project.id,
+                user_id=user_id,
+                undo_stack_json=[version.id],
+                redo_stack_json=[],
+            )
+            db.add(cursor)
+        else:
+            stack = list(cursor.undo_stack_json or [])
+            stack.append(version.id)
+            cursor.undo_stack_json = stack[-40:]
+            cursor.redo_stack_json = []
+
+        # Generate grounded YouTube Content Assistant package & branded thumbnail when requested or in YouTube Studio mode
+        if intent.generate_youtube_package or intent.youtube_mode or current_plan.youtube_mode or bool(current_plan.chapters):
+            try:
+                yt_pkg = generate_youtube_content_package(
+                    project_title=project.title,
+                    instruction=instruction_text,
+                    rendered_video_path=output_path,
+                    work_dir=work_dir,
+                    duration_seconds=render_out.duration_seconds,
+                    chapters=current_plan.chapters,
+                    transcript_segments=transcript_segments,
+                    brand_profile=brand_dict,
+                    ffmpeg_bin=settings.ffmpeg_path,
+                )
+                yt_thumb_key: str | None = thumb_key
+                cand_yt_thumb = yt_pkg.get("thumbnail_path")
+                if cand_yt_thumb and Path(cand_yt_thumb).is_file():
+                    yt_thumb_key, _, _ = storage.store_verified_file(
+                        Path(cand_yt_thumb), user_id, "yt_thumbnails", "yt_thumbnail.jpg", version_id
+                    )
+                db.add(
+                    YouTubeContentPackage(
+                        project_id=project.id,
+                        user_id=user_id,
+                        version_id=version.id,
+                        titles_json=yt_pkg["titles"],
+                        description=yt_pkg["description"],
+                        seo_keywords_json=yt_pkg["seo_keywords"],
+                        hashtags_json=yt_pkg["hashtags"],
+                        chapters_json=yt_pkg["chapters"],
+                        summary=yt_pkg["summary"],
+                        transcript_text=yt_pkg["transcript_text"],
+                        pinned_comment=yt_pkg["pinned_comment"],
+                        thumbnail_text=yt_pkg["thumbnail_text"],
+                        thumbnail_suggestions_json=yt_pkg["thumbnail_suggestions"],
+                        thumbnail_storage_key=yt_thumb_key,
+                        shorts_suggestions_json=yt_pkg["shorts_suggestions"],
+                        social_captions_json=yt_pkg["social_captions"],
+                    )
+                )
+            except Exception as yt_exc:
+                logger.warning("YouTube Content Package generation skipped: %s", yt_exc)
 
         assistant_msg = (
             f"Version {ver_num} is ready ({render_out.width}x{render_out.height}, "

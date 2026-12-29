@@ -46,6 +46,13 @@ async def capabilities() -> dict:
     settings = get_settings()
     ffmpeg_ok = bool(shutil.which(settings.ffmpeg_path) or os.path.isfile(settings.ffmpeg_path))
     ffprobe_ok = bool(shutil.which(settings.ffprobe_path) or os.path.isfile(settings.ffprobe_path))
+    h265_ok = False
+    if ffmpeg_ok:
+        try:
+            enc_proc = subprocess.run([settings.ffmpeg_path, "-hide_banner", "-encoders"], capture_output=True, text=True, timeout=5, shell=False)
+            h265_ok = "libx265" in (enc_proc.stdout or "")
+        except Exception:
+            h265_ok = False
     llm_status = await LLMProviderAdapter().check_availability()
 
     faster_whisper_installed = False
@@ -70,6 +77,9 @@ async def capabilities() -> dict:
         "max_export_resolution": "4k",
         "ffmpeg_available": ffmpeg_ok,
         "ffprobe_available": ffprobe_ok,
+        "h265_supported": h265_ok,
+        "editing_styles_count": 30,
+        "youtube_assistant_enabled": True,
         "llm": llm_status,
         "asr": {
             "provider": settings.av_asr_provider,

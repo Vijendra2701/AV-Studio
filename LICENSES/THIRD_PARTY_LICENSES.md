@@ -30,6 +30,7 @@ Every dependency and optional AI model candidate used by AV Studio has been audi
 | OpenCV (`opencv-python-headless`) | Apache-2.0 | Frame, blur, face, motion analysis | Permissive (headless avoids GPL Qt deps) |
 | PySceneDetect | BSD-3-Clause | Shot boundary detection | Permissive |
 | NumPy / SciPy | BSD-3-Clause | DSP & array processing | Permissive |
+| Pillow & qrcode | HPND / BSD-3-Clause | Motion graphics, thumbnails & QR badges | Permissive |
 | FFmpeg / FFprobe (LGPL build or GPL build) | LGPL-2.1+ or GPL-3.0 | Video/audio rendering & inspection | **Important**: `BtbN` GPL build includes `libx264`/`libx265` (`GPL-2.0/3.0`). Self-hosted backend execution respects GPL; for LGPL-only redistribution switch to LGPL FFmpeg + OpenH264 (`BSD-2-Clause`) or hardware MediaCodec. |
 
 ## 3. Optional AI Model Adapters & Weight License Audit

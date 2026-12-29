@@ -6,11 +6,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from av_ai.agents.command_understanding import ParsedCommandIntent
+from av_ai.agents.style_presets import EditingStyleProfile, resolve_editing_style
 from av_backend.schemas.editing_plan import ResolutionSpec
 
 
-def resolve_dimensions(aspect_ratio: str, resolution_label: str = "1080p") -> ResolutionSpec:
-    """Compute even-aligned pixel dimensions for every aspect ratio and resolution up to 4K."""
+def resolve_dimensions(aspect_ratio: str, resolution_label: str = "1080p", source_w: int = 1080, source_h: int = 1920) -> ResolutionSpec:
+    """Compute even-aligned pixel dimensions for every aspect ratio (including 'original') and resolution up to 4K."""
     short_edge = {
         "480p": 480,
         "720p": 720,
@@ -19,15 +20,18 @@ def resolve_dimensions(aspect_ratio: str, resolution_label: str = "1080p") -> Re
         "4k": 2160,
     }.get(resolution_label.lower(), 1080)
 
-    ratios = {
-        "16:9": (16, 9),
-        "9:16": (9, 16),
-        "1:1": (1, 1),
-        "4:5": (4, 5),
-        "4:3": (4, 3),
-        "21:9": (21, 9),
-    }
-    rw, rh = ratios.get(aspect_ratio, (9, 16))
+    if aspect_ratio == "original" and source_w > 0 and source_h > 0:
+        rw, rh = source_w, source_h
+    else:
+        ratios = {
+            "16:9": (16, 9),
+            "9:16": (9, 16),
+            "1:1": (1, 1),
+            "4:5": (4, 5),
+            "4:3": (4, 3),
+            "21:9": (21, 9),
+        }
+        rw, rh = ratios.get(aspect_ratio, (9, 16))
     if rw >= rh:
         h = short_edge
         w = int(round(h * (rw / rh)))
@@ -49,6 +53,7 @@ def resolve_dimensions(aspect_ratio: str, resolution_label: str = "1080p") -> Re
 @dataclass
 class CreativeDirection:
     creative_style: str
+    editing_style: str
     target_platform: str
     aspect_ratio: str
     color_preset: str
@@ -63,6 +68,7 @@ class CreativeDirection:
     low_light_boost: bool
     denoise_video: bool
     target_shot_duration: float
+    style_profile: EditingStyleProfile | None = None
 
 
 def direct_creative_plan(
@@ -80,22 +86,33 @@ def direct_creative_plan(
     ref = reference_style or {}
     brand = brand_profile or {}
 
-    platform = intent.target_platform or prefs.get("preferred_platform") or "instagram_reel"
-    default_ar = "9:16" if platform in {"instagram_reel", "youtube_shorts", "whatsapp_status"} else ("4:5" if platform == "instagram_feed" else "16:9")
+    style_profile = resolve_editing_style(
+        getattr(intent, "editing_style", None),
+        intent.target_platform or prefs.get("preferred_platform"),
+        intent.raw_instruction,
+        media_analyses,
+    )
+
+    platform = intent.target_platform or prefs.get("preferred_platform") or (
+        "youtube_video" if style_profile.enable_youtube_structure else "instagram_reel"
+    )
+    default_ar = "9:16" if platform in {"instagram_reel", "youtube_shorts", "whatsapp_status"} else (
+        "4:5" if platform == "instagram_feed" else style_profile.aspect_ratio
+    )
     aspect_ratio = intent.aspect_ratio or ref.get("aspect_ratio") or prefs.get("preferred_aspect_ratio") or default_ar
 
-    style = intent.creative_style or brand.get("visual_style") or prefs.get("preferred_style") or "premium_cinematic"
+    style = intent.creative_style or brand.get("visual_style") or prefs.get("preferred_style") or style_profile.style_id
 
     color_preset = (
         intent.color_preset
         or ref.get("recommended_color_preset")
         or prefs.get("preferred_color_preset")
-        or ("cinematic_warm" if "cinematic" in style else "vibrant_social")
+        or style_profile.color_preset
     )
 
-    transition_style = ref.get("recommended_transition_style") or prefs.get("preferred_transition") or "cross_dissolve"
-    transition_duration = float(ref.get("recommended_transition_duration") or 0.45)
-    music_mood = intent.music_mood or ref.get("recommended_music_mood") or brand.get("music_preferences_json", {}).get("mood") or "cinematic"
+    transition_style = intent.transition_style or ref.get("recommended_transition_style") or prefs.get("preferred_transition") or style_profile.transition_style
+    transition_duration = float(ref.get("recommended_transition_duration") or style_profile.transition_duration or 0.45)
+    music_mood = intent.music_mood or ref.get("recommended_music_mood") or brand.get("music_preferences_json", {}).get("mood") or style_profile.music_mood
     music_volume = float(prefs.get("preferred_music_volume") or 0.16)
 
     if intent.music_volume_delta == "softer":
@@ -110,11 +127,12 @@ def direct_creative_plan(
     has_blur = any(m.get("quality_flags", {}).get("has_blurry_scenes") for m in media_analyses)
     has_faces = any(m.get("has_faces") for m in media_analyses)
 
-    target_shot_dur = float(ref.get("avg_shot_duration_seconds") or (2.8 if aspect_ratio == "9:16" else 4.5))
-    sub_style = intent.subtitle_style or brand.get("caption_style_json", {}).get("style") or prefs.get("preferred_subtitle_style") or "clean_modern"
+    target_shot_dur = float(ref.get("avg_shot_duration_seconds") or style_profile.target_shot_duration or 3.0)
+    sub_style = intent.subtitle_style or brand.get("caption_style_json", {}).get("style") or prefs.get("preferred_subtitle_style") or style_profile.subtitle_style
 
     return CreativeDirection(
         creative_style=style,
+        editing_style=style_profile.style_id,
         target_platform=platform,
         aspect_ratio=aspect_ratio,
         color_preset=color_preset,
@@ -123,10 +141,11 @@ def direct_creative_plan(
         music_mood=music_mood,
         music_volume=music_volume,
         subtitle_style=sub_style,
-        use_subtitles=intent.subtitles_requested or bool(prefs.get("always_subtitles", False)),
+        use_subtitles=intent.subtitles_requested or style_profile.default_subtitles or bool(prefs.get("always_subtitles", False)),
         smart_reframe=has_faces or aspect_ratio in {"9:16", "4:5", "1:1"},
         stabilize=intent.stabilize or has_shaky,
         low_light_boost=has_dark,
         denoise_video=has_blur or has_dark,
         target_shot_duration=target_shot_dur,
+        style_profile=style_profile,
     )

@@ -74,16 +74,28 @@ async def create_export(
     if plan_row:
         aspect_ratio = EditingPlanSchema.model_validate(plan_row.plan_json).aspect_ratio
 
-    res_spec = resolve_dimensions(aspect_ratio, payload.resolution)
+    res_spec = resolve_dimensions(aspect_ratio, payload.resolution, source_w=version.width or 1080, source_h=version.height or 1920)
     q_mult = {"standard": 0.75, "high": 1.0, "ultra": 1.35}[payload.quality]
+    eff_fps = float(payload.fps) if payload.fps > 0 else float(version.fps or 30.0)
     if payload.format in {"mp3", "aac"}:
         bitrate_kbps = 192
     elif payload.format == "wav":
         bitrate_kbps = 1536
+    elif payload.custom_bitrate_kbps is not None:
+        bitrate_kbps = payload.custom_bitrate_kbps
     else:
-        bitrate_kbps = int(BITRATE_KBPS_MAP[payload.resolution] * q_mult * (payload.fps / 30.0) ** 0.5)
+        bitrate_kbps = int(BITRATE_KBPS_MAP[payload.resolution] * q_mult * (eff_fps / 30.0) ** 0.5)
 
     est_bytes = int((bitrate_kbps * 1000 / 8) * max(1.0, version.duration_seconds))
+
+    if payload.format in {"mp3", "wav", "aac"}:
+        vcodec = "none"
+    elif payload.format == "webm":
+        vcodec = "libvpx-vp9"
+    elif payload.codec == "h265" and payload.format in {"mp4", "mov", "mkv"}:
+        vcodec = "libx265"
+    else:
+        vcodec = "libx264"
 
     export_id = new_uuid()
     ex = ExportFile(
@@ -96,7 +108,7 @@ async def create_export(
         height=res_spec.height,
         fps=float(payload.fps),
         output_format=payload.format,
-        video_codec="none" if payload.format in {"mp3", "wav", "aac"} else ("libvpx-vp9" if payload.format == "webm" else "libx264"),
+        video_codec=vcodec,
         audio_codec="aac" if payload.format in {"mp4", "mov", "mkv", "aac"} else payload.format,
         bitrate_kbps=bitrate_kbps,
         has_watermark=payload.include_brand_watermark,
@@ -113,8 +125,13 @@ async def create_export(
         status="queued",
         current_stage="queued",
         progress_percent=5.0,
-        stage_message=f"Queued {payload.resolution} {payload.format.upper()} export",
-        payload_json={"export_id": export_id, "quality": payload.quality},
+        stage_message=f"Queued {payload.resolution} {payload.format.upper()} ({payload.codec.upper()}) export",
+        payload_json={
+            "export_id": export_id,
+            "quality": payload.quality,
+            "codec": payload.codec,
+            "custom_bitrate_kbps": payload.custom_bitrate_kbps,
+        },
     )
     db.add(job)
     await db.commit()

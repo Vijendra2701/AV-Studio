@@ -480,3 +480,36 @@ class ProjectAssetUsage(Base):
     timestamp_start: Mapped[float | None] = mapped_column(Float, nullable=True)
     timestamp_end: Mapped[float | None] = mapped_column(Float, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class YouTubeContentPackage(Base):
+    __tablename__ = "youtube_content_packages"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=new_uuid)
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    version_id: Mapped[str] = mapped_column(ForeignKey("project_versions.id", ondelete="CASCADE"), nullable=False, index=True)
+    titles_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    description: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    seo_keywords_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    hashtags_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    chapters_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    summary: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    transcript_text: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    pinned_comment: Mapped[str] = mapped_column(Text, default="", nullable=False)
+    thumbnail_text: Mapped[str] = mapped_column(String(120), default="", nullable=False)
+    thumbnail_suggestions_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    thumbnail_storage_key: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    shorts_suggestions_json: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list, nullable=False)
+    social_captions_json: Mapped[dict[str, str]] = mapped_column(JSON, default=dict, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+
+
+class ProjectRevisionCursor(Base):
+    __tablename__ = "project_revision_cursors"
+
+    project_id: Mapped[str] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"), primary_key=True)
+    user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    undo_stack_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    redo_stack_json: Mapped[list[str]] = mapped_column(JSON, default=list, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow, nullable=False)

@@ -15,12 +15,25 @@ def build_voice_audio_filter_chain(policy: VoicePreservationPolicy, sample_rate:
 
     filters: list[str] = []
 
-    # 1. Noise & echo reduction (only when requested or auto-needed without altering identity)
+    # 1. Noise, wind, hum, & echo reduction (without altering speaker identity)
     if policy.noise_reduction:
         filters.append("highpass=f=80")
         filters.append("afftdn=nf=-25")
+    if policy.wind_reduction:
+        filters.append("highpass=f=125")
+        filters.append("afftdn=nf=-22")
+    if policy.hum_removal:
+        filters.append("bandreject=f=50:width_type=q:width=4")
+        filters.append("bandreject=f=60:width_type=q:width=4")
     if policy.echo_reduction:
         filters.append("agate=threshold=-42dB:ratio=2.5:attack=10:release=120")
+    if policy.voice_isolation:
+        filters.extend([
+            "highpass=f=95",
+            "lowpass=f=7600",
+            "equalizer=f=300:width_type=q:width=1.0:g=2.0",
+            "equalizer=f=2800:width_type=q:width=1.2:g=3.5",
+        ])
 
     # 2. Voice EQ & Clarity (explicit clarity/broadcast/soft/energetic or custom bass/mid/treble)
     if policy.voice_clarity_boost or policy.eq_preset == "broadcast_pro":

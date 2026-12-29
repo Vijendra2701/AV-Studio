@@ -14,12 +14,15 @@ from PIL import Image, ImageDraw, ImageFont
 from av_backend.schemas.editing_plan import (
     BackgroundMusicOperation,
     BrollOverlayOperation,
+    CameraMotionOperation,
     ColorGradeOperation,
     EditingPlanSchema,
     KeyframeAnimationOperation,
     LogoOverlayOperation,
     MemeEffectOperation,
+    MotionGraphicOperation,
     PictureInPictureOperation,
+    PrivacyBlurOperation,
     SoundEffectOperation,
     SplitScreenOperation,
     TextOverlayOperation,
@@ -37,9 +40,11 @@ from av_video.effects.filter_builder import (
     build_scale_pad_or_reframe,
     build_transform_filters,
 )
+from av_video.graphics.motion_graphics import render_motion_graphic_png
 from av_video.subtitles.subtitle_builder import (
     SubtitleSegment,
     clip_segments_to_duration,
+    filter_and_translate_segments,
     write_ass,
     write_srt,
     write_vtt,
@@ -190,7 +195,7 @@ def execute_editing_plan(
 
     target_w = plan.resolution.width
     target_h = plan.resolution.height
-    target_fps = plan.export.fps
+    raw_fps = plan.export.fps
 
     trim_ops = [op for op in plan.operations if isinstance(op, TrimOperation)]
     if not trim_ops:
@@ -207,6 +212,9 @@ def execute_editing_plan(
     sfx_ops = [op for op in plan.operations if isinstance(op, SoundEffectOperation)]
     broll_ops = [op for op in plan.operations if isinstance(op, BrollOverlayOperation)]
     meme_ops = [op for op in plan.operations if isinstance(op, MemeEffectOperation)]
+    mg_ops = [op for op in plan.operations if isinstance(op, MotionGraphicOperation)]
+    cam_ops = [op for op in plan.operations if isinstance(op, CameraMotionOperation)]
+    blur_ops = [op for op in plan.operations if isinstance(op, PrivacyBlurOperation)]
     source_audio = plan.voice_policy.source_audio
     if source_audio != "include" and not plan.voice_policy.voice_modification_requested:
         raise ValueError("Suppressing source audio requires explicit approval.")
@@ -239,6 +247,7 @@ def execute_editing_plan(
             raise ValueError(f"Unknown source_id '{clip.source_id}' in editing plan.")
         src_path, media_type, analysis = source_paths[clip.source_id]
         probe = probe_media(src_path, ffprobe_bin=ffprobe_bin)
+        target_fps = raw_fps if raw_fps > 0 else float(probe.fps or 30.0)
 
         seg_dur = round(max(0.2, (clip.end_seconds - clip.start_seconds) / clip.speed), 3)
         seg_out = work_dir / f"seg_{idx:03d}.mp4"
@@ -262,7 +271,7 @@ def execute_editing_plan(
             vfilters.extend(build_keyframe_motion_filters(kf, target_w, target_h, target_fps, seg_dur))
         else:
             for t in transform_ops:
-                vfilters.extend(build_transform_filters(t))
+                vfilters.extend(build_transform_filters(t, probe.width, probe.height))
             vfilters.extend(build_scale_pad_or_reframe(target_w, target_h, probe.width, probe.height, smart_reframe, cx, cy))
             if clip.reverse:
                 vfilters.append("reverse")
@@ -420,12 +429,13 @@ def execute_editing_plan(
         for i in range(1, len(segment_paths)):
             tr = transition_ops[min(i - 1, len(transition_ops) - 1)]
             tr_name = resolve_xfade_name(tr.style)
-            tr_dur = min(tr.duration_seconds, max(0.15, min(accum_dur, segment_durations[i]) * 0.4))
+            tr_dur = min(tr.duration_seconds, max(0.05, min(accum_dur, segment_durations[i]) * 0.4))
+            audio_tr_dur = min(tr_dur + 0.35, min(accum_dur, segment_durations[i]) * 0.45) if tr.style in {"j_cut", "l_cut", "audio_crossfade"} else tr_dur
             offset = max(0.05, accum_dur - tr_dur)
             out_v = f"[v{i}]"
             out_a = f"[a{i}]"
             filter_parts.append(f"{cur_v}[{i}:v]xfade=transition={tr_name}:duration={tr_dur:.3f}:offset={offset:.3f}{out_v}")
-            filter_parts.append(f"{cur_a}[{i}:a]acrossfade=d={tr_dur:.3f}{out_a}")
+            filter_parts.append(f"{cur_a}[{i}:a]acrossfade=d={audio_tr_dur:.3f}{out_a}")
             cur_v = out_v
             cur_a = out_a
             accum_dur = offset + segment_durations[i]
@@ -535,11 +545,17 @@ def execute_editing_plan(
         clipped_subs = clip_segments_to_duration(subtitle_segments, total_dur)
         if clipped_subs:
             sub_cfg = sub_ops[0]
+            clipped_subs = filter_and_translate_segments(
+                clipped_subs,
+                translate_to=sub_cfg.translate_to,
+                important_only=(sub_cfg.style == "important_only"),
+                important_keywords=sub_cfg.important_keywords,
+                add_emoji=(sub_cfg.style == "emoji_captions"),
+            )
             srt_path = write_srt(clipped_subs, work_dir / "subtitles.srt")
             vtt_path = write_vtt(clipped_subs, work_dir / "subtitles.vtt")
             if sub_cfg.burn_in:
                 pos = "bottom" if sub_cfg.position == "auto_safe" else sub_cfg.position
-                # Use safe_subtitle_zone from primary video analysis if auto_safe
                 if sub_cfg.position == "auto_safe":
                     first_src_analysis = source_paths[trim_ops[0].source_id][2]
                     pos = first_src_analysis.get("safe_subtitle_zone", "bottom")
@@ -555,6 +571,8 @@ def execute_editing_plan(
                     primary_color=sub_cfg.primary_color,
                     highlight_color=sub_cfg.highlight_color,
                     outline_color=sub_cfg.outline_color,
+                    important_keywords=sub_cfg.important_keywords,
+                    include_speaker_labels=sub_cfg.include_speaker_labels,
                 )
                 filter_parts.append(f"{cur_v}ass=subtitles.ass[v_sub]")
                 cur_v = "[v_sub]"
@@ -638,11 +656,82 @@ def execute_editing_plan(
             )
             filter_parts.append(f"[vm_{mi}][vsh_{mi}]overlay=0:0:enable='between(t,{st:.2f},{en:.2f})'[v_meme_{mi}]")
             cur_v = f"[v_meme_{mi}]"
-        elif mop.effect_type == "dramatic_bw":
+        elif mop.effect_type in {"dramatic_bw", "freeze_reaction"}:
             filter_parts.append(f"{cur_v}split=2[vm_{mi}][vb_{mi}]")
             filter_parts.append(f"[vb_{mi}]hue=s=0,eq=contrast=1.24[vbw_{mi}]")
             filter_parts.append(f"[vm_{mi}][vbw_{mi}]overlay=0:0:enable='between(t,{st:.2f},{en:.2f})'[v_meme_{mi}]")
             cur_v = f"[v_meme_{mi}]"
+
+    # Optional Camera Motion & Dynamic Retention Zooms (punch-in, cursor zoom, handheld)
+    for ci, cop in enumerate(cam_ops[:6]):
+        st = max(0.0, min(cop.at_seconds, max(0.1, total_dur - 0.3)))
+        en = max(st + 0.3, min(st + cop.duration_seconds, total_dur))
+        inv = 1.0 / max(1.05, min(1.8, cop.intensity))
+        fx = max(0.15, min(0.85, cop.focus_x))
+        fy = max(0.15, min(0.85, cop.focus_y))
+        if cop.effect == "handheld":
+            filter_parts.append(f"{cur_v}split=2[cm_{ci}][cs_{ci}]")
+            filter_parts.append(
+                f"[cs_{ci}]crop=iw*0.94:ih*0.94:'(iw-ow)/2+6*sin(t*14)':'(ih-oh)/2+5*cos(t*11)',scale={target_w}:{target_h}:flags=lanczos[cm_out_{ci}]"
+            )
+            filter_parts.append(f"[cm_{ci}][cm_out_{ci}]overlay=0:0:enable='between(t,{st:.2f},{en:.2f})'[v_cam_{ci}]")
+        else:
+            filter_parts.append(f"{cur_v}split=2[cm_{ci}][cz_{ci}]")
+            crop_expr = (
+                f"crop='trunc(iw*{inv:.3f}/2)*2':'trunc(ih*{inv:.3f}/2)*2':"
+                f"'max(0,min(iw-ow,iw*{fx:.3f}-ow/2))':'max(0,min(ih-oh,ih*{fy:.3f}-oh/2))',"
+                f"scale={target_w}:{target_h}:flags=lanczos"
+            )
+            filter_parts.append(f"[cz_{ci}]{crop_expr}[cm_out_{ci}]")
+            filter_parts.append(f"[cm_{ci}][cm_out_{ci}]overlay=0:0:enable='between(t,{st:.2f},{en:.2f})'[v_cam_{ci}]")
+        cur_v = f"[v_cam_{ci}]"
+
+    # Optional Privacy Blur & Background Blur (faces / passwords / sensitive regions)
+    for bi_p, pop in enumerate(blur_ops[:4]):
+        st = max(0.0, min(pop.start_seconds, max(0.1, total_dur - 0.2)))
+        en = min(total_dur, pop.end_seconds if pop.end_seconds else total_dur)
+        if en <= st + 0.1:
+            continue
+        if pop.mode == "background_blur":
+            cw = max(120, int(target_w * 0.72) // 2 * 2)
+            ch = max(120, int(target_h * 0.78) // 2 * 2)
+            cx = (target_w - cw) // 2
+            cy = (target_h - ch) // 2
+            filter_parts.append(f"{cur_v}split=2[bg_raw_{bi_p}][fg_raw_{bi_p}]")
+            filter_parts.append(f"[bg_raw_{bi_p}]boxblur=16:2[bg_bl_{bi_p}]")
+            filter_parts.append(f"[fg_raw_{bi_p}]crop={cw}:{ch}:{cx}:{cy}[fg_c_{bi_p}]")
+            filter_parts.append(f"[bg_bl_{bi_p}][fg_c_{bi_p}]overlay={cx}:{cy}:enable='between(t,{st:.2f},{en:.2f})'[v_priv_{bi_p}]")
+            cur_v = f"[v_priv_{bi_p}]"
+        else:
+            bx = max(0.0, min(0.85, pop.box_x))
+            by = max(0.0, min(0.85, pop.box_y))
+            bw = max(64, int(target_w * max(0.08, min(0.9, pop.box_w))) // 2 * 2)
+            bh = max(48, int(target_h * max(0.08, min(0.9, pop.box_h))) // 2 * 2)
+            px = max(0, min(target_w - bw, int(target_w * bx)))
+            py = max(0, min(target_h - bh, int(target_h * by)))
+            filter_parts.append(f"{cur_v}split=2[pm_{bi_p}][pb_{bi_p}]")
+            filter_parts.append(f"[pb_{bi_p}]crop={bw}:{bh}:{px}:{py},boxblur=18:2[pbl_{bi_p}]")
+            filter_parts.append(f"[pm_{bi_p}][pbl_{bi_p}]overlay={px}:{py}:enable='between(t,{st:.2f},{en:.2f})'[v_priv_{bi_p}]")
+            cur_v = f"[v_priv_{bi_p}]"
+
+    # Optional Motion Graphics (Progress Bar, Lower Thirds, Chapters, Subscribe/End Screen, QR, Charts)
+    for gi, mop in enumerate(mg_ops[:8]):
+        st = max(0.0, min(mop.start_seconds, max(0.1, total_dur - 0.2)))
+        en = max(st + 0.3, min(mop.end_seconds, total_dur))
+        if mop.graphic_kind == "progress_bar":
+            color_hex = mop.accent_color if mop.accent_color.startswith("#") else "#A78BFA"
+            filter_parts.append(
+                f"{cur_v}drawbox=x=0:y=ih-8:w='iw*min(1,t/{max(0.5, total_dur):.3f})':h=8:color={color_hex}@0.92:t=fill[v_mg_{gi}]"
+            )
+            cur_v = f"[v_mg_{gi}]"
+            continue
+        mg_png, gx, gy = render_motion_graphic_png(mop, target_w, target_h, work_dir / f"mg_{gi}.png")
+        inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", mg_png.name])
+        si = next_idx
+        next_idx += 1
+        x_expr = gx if mop.animation != "slide_left" else f"if(lt(t-{st:.2f},0.35),W-((W-({gx}))*(t-{st:.2f})/0.35),{gx})"
+        filter_parts.append(f"{cur_v}[{si}:v]overlay=x='{x_expr}':y='{gy}':enable='between(t,{st:.2f},{en:.2f})'[v_mg_{gi}]")
+        cur_v = f"[v_mg_{gi}]"
 
     # Optional Logo / User-requested Brand Watermark
     if logo_ops and logo_file_path and logo_file_path.is_file():
@@ -754,9 +843,13 @@ def execute_editing_plan(
             cmd.extend(["-map", "0:v:0", "-map", "0:a:0"])
         cmd.extend(["-c:v", vcodec])
         if vcodec in {"libx264", "libx265"}:
-            cmd.extend(["-preset", "fast", "-crf", str(plan.export.crf), "-pix_fmt", "yuv420p"])
+            if plan.export.custom_bitrate_kbps:
+                kbps = plan.export.custom_bitrate_kbps
+                cmd.extend(["-preset", "fast", "-b:v", f"{kbps}k", "-maxrate", f"{int(kbps * 1.2)}k", "-bufsize", f"{kbps * 2}k", "-pix_fmt", "yuv420p"])
+            else:
+                cmd.extend(["-preset", "fast", "-crf", str(plan.export.crf), "-pix_fmt", "yuv420p"])
         elif vcodec == "libvpx-vp9":
-            cmd.extend(["-b:v", "0", "-crf", str(max(24, plan.export.crf + 6)), "-deadline", "realtime"])
+            cmd.extend(["-b:v", f"{plan.export.custom_bitrate_kbps}k" if plan.export.custom_bitrate_kbps else "0", "-crf", str(max(24, plan.export.crf + 6)), "-deadline", "realtime"])
         cmd.extend(["-c:a", acodec, "-b:a", f"{plan.export.audio_bitrate_kbps}k"])
         if fmt in {"mp4", "mov"}:
             cmd.extend(["-movflags", "+faststart"])

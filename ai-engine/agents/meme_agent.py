@@ -1,4 +1,4 @@
-"""AI Meme Editing Agent scheduling synchronized comedy stickers, zoom punches, and SFX (Section 7)."""
+"""AI Meme Editing Agent scheduling synchronized comedy stickers, zoom punches, freeze reactions, and SFX (Section 13)."""
 
 from __future__ import annotations
 
@@ -13,10 +13,9 @@ def plan_meme_operations(
     media_analyses: list[dict[str, Any]],
     total_duration: float,
 ) -> tuple[list[MemeEffectOperation], list[SoundEffectOperation]]:
-    if not intent.meme_requested:
+    if not intent.meme_requested and getattr(intent, "editing_style", "") != "funny_meme":
         return [], []
 
-    # Locate punchline moments from pauses, beat peaks, or evenly spaced comedy beats
     candidate_times: list[float] = []
     for analysis in media_analyses:
         audio = analysis.get("audio") or {}
@@ -29,18 +28,18 @@ def plan_meme_operations(
                 candidate_times.append(float(bt))
 
     if not candidate_times:
-        candidate_times = [round(min(max(0.35, total_duration * 0.32), max(0.4, total_duration - 0.7)), 2)]
+        candidate_times = [round(min(max(0.35, total_duration * 0.30), max(0.4, total_duration - 0.7)), 2)]
         if total_duration >= 4.0:
-            candidate_times.append(round(min(total_duration * 0.68, total_duration - 0.7), 2))
+            candidate_times.append(round(min(total_duration * 0.65, total_duration - 0.7), 2))
 
     meme_ops: list[MemeEffectOperation] = []
     sfx_ops: list[SoundEffectOperation] = []
-    captions = ["WAIT FOR IT...", "LOL!", "NO WAY!"]
-    effects = ["reaction_sticker", "zoom_punch", "camera_shake"]
-    sfx_choices = ["cartoon boing pop", "whoosh pop", "comedy spring"]
+    captions = ["WAIT FOR IT...", "PLOT TWIST!", "NO WAY!"]
+    effects = ["reaction_sticker", "zoom_punch", "camera_shake", "freeze_reaction"]
+    sfx_choices = ["cartoon boing pop", "record scratch", "comedy spring", "camera shutter"]
 
-    for idx, t in enumerate(candidate_times[:2]):
-        dur = min(1.3, max(0.5, total_duration - t - 0.1))
+    for idx, t in enumerate(candidate_times[:3]):
+        dur = min(1.3, max(0.45, total_duration - t - 0.1))
         if dur < 0.4:
             continue
         meme_ops.append(

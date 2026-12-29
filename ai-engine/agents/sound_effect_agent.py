@@ -14,7 +14,7 @@ def plan_sound_effect_operations(
     if not intent.sfx_requested and not intent.sfx_queries:
         return ops
 
-    ambient_tokens = ("rain", "thunder", "wind", "forest", "ocean", "fire", "nature", "city")
+    ambient_tokens = ("rain", "thunder", "wind", "forest", "ocean", "fire", "nature", "city", "traffic")
     for idx, q in enumerate(intent.sfx_queries[:3]):
         is_ambient = any(tok in q.lower() for tok in ambient_tokens)
         if is_ambient:
@@ -28,7 +28,7 @@ def plan_sound_effect_operations(
                 )
             )
         else:
-            at_t = min(max(0.2, total_duration * 0.25 + idx * 1.8), max(0.3, total_duration - 0.6))
+            at_t = min(max(0.2, total_duration * 0.25 + idx * 1.6), max(0.3, total_duration - 0.6))
             ops.append(
                 SoundEffectOperation(
                     query=q,

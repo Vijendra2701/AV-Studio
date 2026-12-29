@@ -1,6 +1,7 @@
 package com.avstudio.app.features.projects
 
 import androidx.compose.foundation.horizontalScroll
+import com.avstudio.app.ALL_30_EDITING_STYLES
 import com.avstudio.app.AudioChoice
 import com.avstudio.app.InternetMediaOptions
 import com.avstudio.app.InternetMediaOptionsCard
@@ -47,12 +48,15 @@ fun NewProjectScreen(
     onStopVoiceRecord: () -> Unit,
     onPlayVoicePreview: () -> Unit,
     onUpdateVoiceDraft: (String) -> Unit,
-    onLaunchProject: (String, String, String, String?, List<PendingUploadItem>, String, String, Int?, InternetMediaOptions, String) -> Unit
+    onLaunchProject: (String, String, String, String?, List<PendingUploadItem>, String, String, Int?, InternetMediaOptions, String, String?, Boolean) -> Unit
 ) {
     val context = LocalContext.current
     var title by remember { mutableStateOf("") }
     var platform by remember { mutableStateOf("instagram_reel") }
     var aspectRatio by remember { mutableStateOf("9:16") }
+    var editingStyle by remember { mutableStateOf("auto_ai_director") }
+    var generateYoutubePkg by remember { mutableStateOf(false) }
+    var showAllStylesDialog by remember { mutableStateOf(false) }
     var selectedBrandId by remember { mutableStateOf<String?>(null) }
     var instruction by remember { mutableStateOf("") }
     var multiClipCount by remember { mutableStateOf(1) }
@@ -168,16 +172,75 @@ fun NewProjectScreen(
                 }
             }
 
-            Text("2. Platform & Aspect Ratio", style = MaterialTheme.typography.titleMedium)
+            Text("2. Platform, Style & Aspect Ratio", style = MaterialTheme.typography.titleMedium)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                listOf("9:16", "16:9", "1:1", "4:5", "21:9").forEach { ar ->
-                    FilterChip(selected = aspectRatio == ar, onClick = { aspectRatio = ar }, label = { Text(ar) })
+                listOf("9:16", "16:9", "1:1", "4:5", "21:9", "original").forEach { ar ->
+                    FilterChip(
+                        selected = aspectRatio == ar,
+                        onClick = { aspectRatio = ar },
+                        label = { Text(if (ar == "original") "Original" else ar) }
+                    )
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
                 listOf("instagram_reel" to "Reels", "youtube_shorts" to "Shorts", "youtube_video" to "YouTube", "product_ad" to "Product Ad").forEach { (k, v) ->
-                    FilterChip(selected = platform == k, onClick = { platform = k }, label = { Text(v) })
+                    FilterChip(
+                        selected = platform == k,
+                        onClick = {
+                            platform = k
+                            if (k == "youtube_video") {
+                                aspectRatio = "16:9"
+                                if (editingStyle == "auto_ai_director") editingStyle = "professional_youtube"
+                                generateYoutubePkg = true
+                            }
+                        },
+                        label = { Text(v) }
+                    )
                 }
+            }
+
+            val selectedStyleLabel = ALL_30_EDITING_STYLES.firstOrNull { it.first == editingStyle }?.second ?: editingStyle
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                Text("AI Editing Style: $selectedStyleLabel", style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+                TextButton(onClick = { showAllStylesDialog = true }) { Text("All 30 Styles") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                ALL_30_EDITING_STYLES.take(9).forEach { (sid, label) ->
+                    FilterChip(
+                        selected = editingStyle == sid,
+                        onClick = { editingStyle = sid },
+                        label = { Text(label) }
+                    )
+                }
+            }
+            Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("Generate YouTube SEO, Chapters & Thumbnail", style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+                Switch(checked = generateYoutubePkg, onCheckedChange = { generateYoutubePkg = it })
+            }
+
+            if (showAllStylesDialog) {
+                AlertDialog(
+                    onDismissRequest = { showAllStylesDialog = false },
+                    title = { Text("Choose AI Editing Style (30 Presets)") },
+                    text = {
+                        LazyColumn(modifier = Modifier.heightIn(max = 360.dp)) {
+                            items(ALL_30_EDITING_STYLES) { (sid, label) ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    RadioButton(selected = editingStyle == sid, onClick = {
+                                        editingStyle = sid
+                                        showAllStylesDialog = false
+                                    })
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(label, modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    },
+                    confirmButton = { TextButton(onClick = { showAllStylesDialog = false }) { Text("Close") } }
+                )
             }
 
             if (state.brandKits.isNotEmpty()) {
@@ -272,7 +335,9 @@ fun NewProjectScreen(
                         if (state.recordedVoiceFile != null) "voice" else "text",
                         if (multiClipCount > 1) multiClipCount else null,
                         internetOptions,
-                        audioPreferenceParam(choice)
+                        audioPreferenceParam(choice),
+                        editingStyle,
+                        generateYoutubePkg
                     )
                 },
                 enabled = !state.isBusy && !missingSong && pickedItems.any { it.mediaType == "video" || it.mediaType == "image" },

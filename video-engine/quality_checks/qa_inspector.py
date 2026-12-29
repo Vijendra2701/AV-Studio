@@ -13,10 +13,13 @@ import numpy as np
 from av_backend.schemas.editing_plan import (
     BackgroundMusicOperation,
     BrollOverlayOperation,
+    CameraMotionOperation,
     ColorGradeOperation,
     EditingPlanSchema,
     GenerateSubtitlesOperation,
     MemeEffectOperation,
+    MotionGraphicOperation,
+    PrivacyBlurOperation,
     SoundEffectOperation,
     TextOverlayOperation,
     VideoEnhancementOperation,
@@ -284,8 +287,24 @@ def inspect_rendered_video(
                     "message": "Requested voice pitch/style transformation produced no measurable spectral change.",
                 })
 
-    if (broll_ops or meme_ops) and not is_audio_only and source_video_path and source_video_path.is_file():
-        check_t = broll_ops[0].start_seconds + 0.25 if broll_ops else meme_ops[0].at_seconds + 0.25
+    motion_ops = [op for op in plan.operations if isinstance(op, MotionGraphicOperation)]
+    cam_ops = [op for op in plan.operations if isinstance(op, CameraMotionOperation)]
+    blur_ops = [op for op in plan.operations if isinstance(op, PrivacyBlurOperation)]
+    metrics["motion_graphics_count"] = len(motion_ops)
+    metrics["camera_motions_count"] = len(cam_ops)
+    metrics["privacy_blurs_count"] = len(blur_ops)
+
+    if (broll_ops or meme_ops or motion_ops or cam_ops or blur_ops) and not is_audio_only and source_video_path and source_video_path.is_file():
+        if broll_ops:
+            check_t = broll_ops[0].start_seconds + 0.25
+        elif meme_ops:
+            check_t = meme_ops[0].at_seconds + 0.25
+        elif motion_ops:
+            check_t = motion_ops[0].start_seconds + 0.25
+        elif cam_ops:
+            check_t = cam_ops[0].at_seconds + 0.25
+        else:
+            check_t = min(0.5, (probe.duration_seconds or 1.0) * 0.25)
         in_frame = _extract_frame_rgb(source_video_path, check_t, ffmpeg_bin)
         out_frame = _extract_frame_rgb(output_path, check_t, ffmpeg_bin)
         if in_frame is not None and out_frame is not None:

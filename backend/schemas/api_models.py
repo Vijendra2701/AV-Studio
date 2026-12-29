@@ -81,6 +81,43 @@ class EditInstructionRequest(BaseModel):
     preserve_original_voice: bool = True
     auto_sync_media: bool = True
     audio_preference: str | None = None
+    editing_style: str | None = None
+    generate_youtube_package: bool = False
+
+
+class YouTubeContentPackageResponse(BaseModel):
+    id: str
+    project_id: str
+    version_id: str
+    titles: list[str] = Field(default_factory=list)
+    description: str = ""
+    seo_keywords: list[str] = Field(default_factory=list)
+    hashtags: list[str] = Field(default_factory=list)
+    chapters: list[dict[str, Any]] = Field(default_factory=list)
+    summary: str = ""
+    transcript_text: str = ""
+    pinned_comment: str = ""
+    thumbnail_text: str = ""
+    thumbnail_suggestions: list[str] = Field(default_factory=list)
+    thumbnail_url: str | None = None
+    shorts_suggestions: list[dict[str, Any]] = Field(default_factory=list)
+    social_captions: dict[str, str] = Field(default_factory=dict)
+    created_at: datetime
+
+
+class VersionCompareResponse(BaseModel):
+    project_id: str
+    version_a: int
+    version_b: int
+    duration_diff_seconds: float
+    resolution_a: str
+    resolution_b: str
+    operations_added: list[str] = Field(default_factory=list)
+    operations_removed: list[str] = Field(default_factory=list)
+    voice_preserved_a: bool
+    voice_preserved_b: bool
+    qa_passed_a: bool
+    qa_passed_b: bool
 
 
 class MediaLicenceRecordResponse(BaseModel):
@@ -203,9 +240,11 @@ class VoiceProfileResponse(BaseModel):
 class ExportRequest(BaseModel):
     version_id: str
     resolution: Literal["480p", "720p", "1080p", "1440p", "4k"] = "1080p"
-    fps: Literal[24, 25, 30, 50, 60] = 30
+    fps: Literal[0, 24, 25, 30, 50, 60] = 30
     format: Literal["mp4", "mov", "webm", "mkv", "gif", "mp3", "wav", "aac"] = "mp4"
     quality: Literal["standard", "high", "ultra"] = "high"
+    codec: Literal["h264", "h265"] = "h264"
+    custom_bitrate_kbps: int | None = Field(default=None, ge=300, le=65000)
     include_brand_watermark: bool = False
 
 
