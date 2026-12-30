@@ -259,10 +259,12 @@ fun AuthScreen(
             onDismissRequest = { showServerDialog = false },
             title = { Text("Configure Backend Server") },
             text = {
-                Column {
-                    Text("Enter your cloud HTTPS backend URL (e.g. https://vijendra2701-av-studio.hf.space/).", style = MaterialTheme.typography.bodyMedium)
-                    Spacer(Modifier.height(10.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Official cloud server: https://kumawatvijay901--av-studio-api.us-east.modal.run/", style = MaterialTheme.typography.bodyMedium)
                     OutlinedTextField(value = urlDraft, onValueChange = { urlDraft = it }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    TextButton(onClick = { urlDraft = com.avstudio.app.BuildConfig.DEFAULT_API_BASE_URL }) {
+                        Text("Use Official Cloud Server")
+                    }
                 }
             },
             confirmButton = {

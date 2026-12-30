@@ -23,6 +23,7 @@ import com.avstudio.core.model.UploadSessionDto
 import com.avstudio.core.model.VersionCompareDto
 import com.avstudio.core.model.WipeUserResultDto
 import com.avstudio.core.model.YouTubeContentPackageDto
+import com.avstudio.core.security.TokenStore
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
 import retrofit2.HttpException
@@ -216,5 +217,15 @@ class VariantAndModelUnitTest {
         assertEquals("u1", initReq.uploadId)
         val sess = UploadSessionDto(uploadId = "u1", status = "completed", receivedBytes = 1024L, totalSizeBytes = 1024L, sourceMediaId = "m1")
         assertEquals("m1", sess.sourceMediaId)
+    }
+
+    @Test
+    fun `token store normalizes server urls and migrates retired hf host`() {
+        val official = "https://kumawatvijay901--av-studio-api.us-east.modal.run/"
+        assertEquals(official, TokenStore.normalizeBaseUrl("https://vijendra2701-av-studio.hf.space/", official))
+        assertEquals(official, TokenStore.normalizeBaseUrl("  ", official))
+        assertEquals(official, TokenStore.normalizeBaseUrl("kumawatvijay901--av-studio-api.us-east.modal.run", official))
+        assertEquals(official, TokenStore.normalizeBaseUrl("https://kumawatvijay901--av-studio-api.us-east.modal.run/api/v1/", official))
+        assertEquals("http://192.168.1.25:8000/", TokenStore.normalizeBaseUrl("http://192.168.1.25:8000", official))
     }
 }

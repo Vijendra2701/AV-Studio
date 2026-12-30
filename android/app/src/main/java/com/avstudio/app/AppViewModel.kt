@@ -148,7 +148,6 @@ class AppViewModel @Inject constructor(
         }
         _state.update { it.copy(installedCertPrefix = appUpdater.getInstalledSigningSha256()?.take(16)) }
         if (tokenStore.isLoggedIn()) {
-            wakeCloudBackend()
             refreshDashboard()
             resumeOngoingJobsIfAny()
         } else {
@@ -225,10 +224,30 @@ class AppViewModel @Inject constructor(
         _state.value.activeProject?.id?.let { openProject(it) }
     }
 
-    fun wakeCloudBackend() {
+    private fun formatServerError(err: Throwable): String = when (err) {
+        is retrofit2.HttpException -> when (err.code()) {
+            401 -> "Authentication failed (HTTP 401). Please check your email and password."
+            403 -> "Access denied (HTTP 403)."
+            404 -> "Endpoint not found (HTTP 404). Verify the server URL."
+            429 -> "Too many requests (HTTP 429). Please wait a moment and try again."
+            502, 503, 504 -> "Cloud server is waking up (HTTP ${err.code()}). Please retry in a few seconds."
+            else -> "Server error (HTTP ${err.code()}): ${err.message()}"
+        }
+        is java.net.UnknownHostException -> "Cannot resolve server address. Check internet connection or server URL."
+        is java.net.SocketTimeoutException -> "Cloud server took too long to respond (cold start). Please tap retry."
+        is java.io.IOException -> "Network connection error: ${err.message ?: "unable to reach server"}."
+        else -> err.message ?: "Unexpected server error."
+    }
+
+    fun wakeCloudBackend(showErrors: Boolean = false) {
         viewModelScope.launch {
             runCatching { api.pingHealth() }
-                .onSuccess { fetchCapabilities() }
+                .onSuccess { fetchCapabilities(showErrors = showErrors) }
+                .onFailure { err ->
+                    if (showErrors) {
+                        _state.update { it.copy(errorBanner = "Server unreachable: ${formatServerError(err)}") }
+                    }
+                }
         }
     }
 
@@ -249,21 +268,47 @@ class AppViewModel @Inject constructor(
     }
 
     fun updateBackendUrl(url: String) {
-        tokenStore.setBackendBaseUrl(url)
+        val normalized = TokenStore.normalizeBaseUrl(url, BuildConfig.DEFAULT_API_BASE_URL)
+        tokenStore.setBackendBaseUrl(normalized)
         _state.update {
             it.copy(
-                backendBaseUrl = tokenStore.getBackendBaseUrl(BuildConfig.DEFAULT_API_BASE_URL),
-                statusBanner = "Backend endpoint updated"
+                backendBaseUrl = normalized,
+                errorBanner = null,
+                statusBanner = "Testing server connection..."
             )
         }
-        fetchCapabilities()
+        viewModelScope.launch {
+            runCatching {
+                api.pingHealth()
+                api.getCapabilities()
+            }.onSuccess { caps ->
+                _state.update {
+                    it.copy(
+                        capabilities = caps,
+                        errorBanner = null,
+                        statusBanner = "Connected to server (${caps.os}, FFmpeg: ${caps.ffmpegAvailable})."
+                    )
+                }
+            }.onFailure { err ->
+                _state.update {
+                    it.copy(
+                        statusBanner = null,
+                        errorBanner = "Server connection failed: ${formatServerError(err)}"
+                    )
+                }
+            }
+        }
     }
 
-    fun fetchCapabilities() {
+    fun fetchCapabilities(showErrors: Boolean = true) {
         viewModelScope.launch {
             runCatching { api.getCapabilities() }
                 .onSuccess { caps -> _state.update { it.copy(capabilities = caps) } }
-                .onFailure { err -> _state.update { it.copy(errorBanner = "Server unreachable: ${err.message}") } }
+                .onFailure { err ->
+                    if (showErrors) {
+                        _state.update { it.copy(errorBanner = "Server unreachable: ${formatServerError(err)}") }
+                    }
+                }
         }
     }
 
@@ -314,7 +359,7 @@ class AppViewModel @Inject constructor(
                 refreshDashboard()
                 onSuccess()
             }.onFailure { err ->
-                _state.update { it.copy(isBusy = false, errorBanner = "Sign in failed: ${err.message}") }
+                _state.update { it.copy(isBusy = false, errorBanner = "Sign in failed: ${formatServerError(err)}") }
             }
         }
     }
@@ -538,6 +583,12 @@ class AppViewModel @Inject constructor(
 
     fun refreshDashboard() {
         viewModelScope.launch {
+            // Wake sleeping cloud container cleanly before issuing dashboard calls
+            val woke = runCatching { api.pingHealth() }.isSuccess
+            if (!woke) {
+                _state.update { it.copy(errorBanner = "Cloud server is waking up or unreachable. Retrying shortly...") }
+                return@launch
+            }
             runCatching { api.getMe() }.onSuccess { me -> _state.update { it.copy(userProfile = me) } }
             runCatching { api.getStorageSummary() }.onSuccess { sum -> _state.update { it.copy(storageSummary = sum) } }
             runCatching { api.listProjects() }.onSuccess { list ->
@@ -551,7 +602,7 @@ class AppViewModel @Inject constructor(
             runCatching { api.listPreferences() }.onSuccess { prefs -> _state.update { it.copy(preferences = prefs) } }
             runCatching { api.listReferenceStyles() }.onSuccess { refs -> _state.update { it.copy(referenceStyles = refs) } }
             runCatching { api.listGeneratedAssets() }.onSuccess { assets -> _state.update { it.copy(generatedAssets = assets) } }
-            fetchCapabilities()
+            fetchCapabilities(showErrors = false)
         }
     }
 

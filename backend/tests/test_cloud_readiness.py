@@ -55,6 +55,13 @@ def test_storage_service_s3_hydration_fallback(tmp_path: Path, monkeypatch):
 @pytest.mark.asyncio
 async def test_health_get_and_head_for_cold_start_wake(test_app):
     _app, client, _tmp = test_app
+    root_get = await client.get("/")
+    assert root_get.status_code == 200
+    assert root_get.json()["status"] == "ok"
+    assert root_get.json()["health_url"] == "/api/v1/system/health"
+    root_head = await client.head("/")
+    assert root_head.status_code == 200
+
     g = await client.get("/api/v1/system/health")
     assert g.status_code == 200
     assert g.json()["status"] == "ok"

@@ -127,11 +127,11 @@ async def check_app_update() -> AppUpdateInfoResponse:
         return cached
 
     fallback = AppUpdateInfoResponse(
-        latest_version_name="1.0.8",
-        latest_version_code=9,
-        release_notes="Adds automatic Vid.stab camera stabilization, intelligent video quality enhancement, and multi-timestamp, playback-cursor, and dialogue-context video editing.",
-        apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.8/AV-Studio.apk",
-        lite_apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.8/AV-Studio-Lite.apk",
+        latest_version_name="1.0.9",
+        latest_version_code=10,
+        release_notes="Release v1.0.9: Fixed cloud server connection issues (added root / health endpoint, extended Modal warm window, preserved sessions across transient refresh errors, cold-start retry backoff, stale URL migration, and R8 Retrofit keep rules).",
+        apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.9/AV-Studio.apk",
+        lite_apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.9/AV-Studio-Lite.apk",
         expected_signing_sha256=EXPECTED_RELEASE_CERT_SHA256,
         release_page_url="https://github.com/Vijendra2701/AV-Studio/releases/latest",
     )

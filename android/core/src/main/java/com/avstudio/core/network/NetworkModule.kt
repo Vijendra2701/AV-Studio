@@ -95,8 +95,11 @@ object NetworkModule {
                     return@synchronized response.request.newBuilder()
                         .header("Authorization", "Bearer ${body.accessToken}")
                         .build()
-                } else {
+                } else if (refreshed != null && refreshed.code() in setOf(401, 403)) {
                     tokenStore.clearSession()
+                    null
+                } else {
+                    // Transient network, cold-start, or 5xx/429 failure: preserve session
                     null
                 }
             }
@@ -105,27 +108,32 @@ object NetworkModule {
         val coldStartRetryInterceptor = Interceptor { chain ->
             val req = chain.request()
             val path = req.url.encodedPath
+            val isAuthControl = req.method.equals("POST", ignoreCase = true) && (
+                path.endsWith("/auth/login") ||
+                    path.endsWith("/auth/refresh")
+                )
             val isIdempotentUploadControl = req.method.equals("POST", ignoreCase = true) && (
                 path.endsWith("/media/upload/init") ||
                     path.endsWith("/complete") ||
-                    path.endsWith("/edit") ||
-                    path.endsWith("/auth/login")
+                    path.endsWith("/edit")
                 )
             val retryableGateway = req.method.equals("GET", ignoreCase = true) ||
                 req.method.equals("HEAD", ignoreCase = true) ||
-                isIdempotentUploadControl
+                isIdempotentUploadControl ||
+                isAuthControl
             val retryableIo = req.method.equals("GET", ignoreCase = true) ||
                 req.method.equals("HEAD", ignoreCase = true) ||
                 path.endsWith("/media/upload/init") ||
-                path.endsWith("/auth/login")
+                isAuthControl
             var attempt = 0
             var lastEx: IOException? = null
             var response: Response? = null
-            while (attempt < 3) {
+            val backoffMs = longArrayOf(2000L, 4000L, 8000L)
+            while (attempt < 4) {
                 try {
                     response?.close()
                     response = chain.proceed(req)
-                    if (!retryableGateway || response.code !in setOf(502, 503, 504)) {
+                    if (!retryableGateway || response.code !in setOf(408, 429, 502, 503, 504)) {
                         return@Interceptor response
                     }
                 } catch (ioe: IOException) {
@@ -133,9 +141,9 @@ object NetworkModule {
                     if (!retryableIo) throw ioe
                 }
                 attempt++
-                if (attempt < 3) {
+                if (attempt < 4) {
                     try {
-                        Thread.sleep(2000L * attempt)
+                        Thread.sleep(backoffMs[(attempt - 1).coerceAtMost(backoffMs.lastIndex)])
                     } catch (_: InterruptedException) {
                         break
                     }

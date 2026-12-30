@@ -62,8 +62,8 @@ ENV = {
     "AV_MAX_CONCURRENT_RENDERS": "1",
     "AV_MAX_UPLOAD_MB": "50",
     "AV_USER_QUOTA_MB": "300",
-    "AV_RATE_LIMIT_PER_MINUTE": "60",
-    "AV_AUTH_RATE_LIMIT_PER_MINUTE": "10",
+    "AV_RATE_LIMIT_PER_MINUTE": "120",
+    "AV_AUTH_RATE_LIMIT_PER_MINUTE": "30",
     "AV_LLM_PROVIDER": "rule_assisted",
     "AV_VLM_PROVIDER": "none",
     "AV_ASR_PROVIDER": "faster_whisper",
@@ -84,9 +84,9 @@ ENV = {
 @app.cls(
     image=image, env=ENV, secrets=[runtime_secret], volumes={DATA: volume},
     cpu=1.0, memory=2048, min_containers=0, max_containers=1,
-    scaledown_window=10, timeout=600, startup_timeout=180,
+    scaledown_window=180, timeout=600, startup_timeout=180,
 )
-@modal.concurrent(max_inputs=8, target_inputs=4)
+@modal.concurrent(max_inputs=16, target_inputs=8)
 class AVStudio:
     @modal.enter()
     async def startup(self):

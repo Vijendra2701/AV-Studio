@@ -112,7 +112,13 @@ fun SettingsScreen(
                         Text("Backend & Hardware Capabilities", style = MaterialTheme.typography.titleMedium)
                         Text("Variant: ${if (BuildConfig.IS_LITE_VARIANT) "AV Studio Lite" else "AV Studio Standard"}", style = MaterialTheme.typography.labelMedium, color = VioletAccent)
                         OutlinedTextField(value = serverInput, onValueChange = { serverInput = it }, label = { Text("API Base URL") }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                        Button(onClick = { onUpdateBackendUrl(serverInput) }) { Text("Apply & Test Server") }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = { onUpdateBackendUrl(serverInput) }) { Text("Apply & Test Server") }
+                            OutlinedButton(onClick = {
+                                serverInput = BuildConfig.DEFAULT_API_BASE_URL
+                                onUpdateBackendUrl(BuildConfig.DEFAULT_API_BASE_URL)
+                            }) { Text("Reset Default") }
+                        }
                         state.capabilities?.let { caps ->
                             Text("Server: ${caps.os} • ${caps.cpuCores} CPUs • FFmpeg: ${caps.ffmpegAvailable} • GPU: ${caps.nvidiaGpuAvailable} • Max Export: ${caps.maxExportResolution}", style = MaterialTheme.typography.bodyMedium)
                         }

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from av_backend.api import (
@@ -59,6 +59,26 @@ def create_app() -> FastAPI:
     app.include_router(creative_router.router)
     app.include_router(exports_router.router)
     app.include_router(storage_router.router)
+
+    @app.api_route("/", methods=["GET", "HEAD"], tags=["System"])
+    async def root(request: Request) -> dict:
+        volume = getattr(request.app.state, "verified_volume", None)
+        ok = True
+        if volume:
+            db_path, media_root, probe = volume
+            ok = (
+                db_path.is_file()
+                and db_path.stat().st_size > 0
+                and (media_root / ".volume-check").is_file()
+                and (media_root / ".volume-check").read_bytes() == probe
+            )
+        return {
+            "status": "ok" if ok else "degraded",
+            "service": "av-studio-backend",
+            "environment": settings.av_env,
+            "health_url": "/api/v1/system/health",
+        }
+
     return app
 
 
