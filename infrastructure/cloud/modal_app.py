@@ -39,7 +39,7 @@ image = (
         "python -c \"import tomllib; d=tomllib.load(open('/opt/avstudio/pyproject.toml','rb')); "
         "deps=d['project']['dependencies']+d['project']['optional-dependencies']['asr']; "
         "open('/tmp/reqs.txt','w').write('\\n'.join(deps))\"",
-        "python -m pip install --no-cache-dir modal==1.7.1 -r /tmp/reqs.txt",
+        "python -m pip install --no-cache-dir 'setuptools>=69.0' wheel modal==1.7.1 -r /tmp/reqs.txt",
     )
 )
 for name in ("backend", "ai-engine", "audio-engine", "video-engine"):
