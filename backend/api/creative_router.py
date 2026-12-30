@@ -7,7 +7,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile, status
 from fastapi.security import HTTPAuthorizationCredentials
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from av_ai.agents.memory_agent import reset_user_preferences
@@ -24,6 +24,7 @@ from av_backend.config import get_settings
 from av_backend.database.models import (
     AIGeneratedAsset,
     BrandProfile,
+    Feedback,
     ProcessingJob,
     ReferenceStyleProfile,
     SourceMedia,
@@ -331,6 +332,26 @@ async def reset_preferences(
     await reset_user_preferences(db, user.id)
     await db.commit()
     return {"reset": True}
+
+
+@router.post("/memory/clear")
+async def clear_ai_memory(
+    dry_run: bool = False,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Clear ALL learned AI preferences, reference editing style memory, and feedback signals."""
+    pref_cnt = len((await db.scalars(select(UserPreference.id).where(UserPreference.user_id == user.id))).all())
+    ref_cnt = len((await db.scalars(select(ReferenceStyleProfile.id).where(ReferenceStyleProfile.user_id == user.id))).all())
+    fb_cnt = len((await db.scalars(select(Feedback.id).where(Feedback.user_id == user.id))).all())
+    total_records = pref_cnt + ref_cnt + fb_cnt
+    if dry_run:
+        return {"dry_run": True, "cleared": False, "affected_records": total_records}
+    await reset_user_preferences(db, user.id)
+    await db.execute(delete(ReferenceStyleProfile).where(ReferenceStyleProfile.user_id == user.id))
+    await db.execute(delete(Feedback).where(Feedback.user_id == user.id))
+    await db.commit()
+    return {"dry_run": False, "cleared": True, "affected_records": total_records}
 
 
 # ---------------- Reference Video Style Analysis ----------------

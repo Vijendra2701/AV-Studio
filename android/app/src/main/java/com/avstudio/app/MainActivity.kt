@@ -162,8 +162,10 @@ class MainActivity : ComponentActivity() {
                             onStopVoiceRecord = { vm.stopVoiceRecordingAndTranscribe() },
                             onPlayVoicePreview = { state.recordedVoiceFile?.let { vm.voiceRecorder.playPreview(it) } },
                             onUpdateVoiceDraft = { vm.setVoiceTranscriptDraft(it) },
-                            onLaunchProject = { title, plat, ar, bp, items, instr, mode, count, inetOpts, audioPref, style, genYt ->
-                                vm.createAndStartAutonomousProject(title, plat, ar, bp, items, instr, mode, count, inetOpts, audioPref, style, genYt) {
+                            onLaunchProject = { title, plat, ar, bp, items, instr, mode, count, inetOpts, audioPref, style, genYt, stabMode, qualMode ->
+                                vm.createAndStartAutonomousProject(
+                                    title, plat, ar, bp, items, instr, mode, count, inetOpts, audioPref, style, genYt, stabMode, qualMode
+                                ) {
                                     nav.navigate("chat") { popUpTo("new_project") { inclusive = true } }
                                 }
                             }
@@ -173,6 +175,8 @@ class MainActivity : ComponentActivity() {
                         ProjectHistoryScreen(
                             state = state,
                             onManage = vm::manageProjects,
+                            onPreviewCleanup = vm::previewProjectsCleanup,
+                            onExecuteCleanup = vm::executeProjectsCleanup,
                             onBack = { nav.popBackStack() },
                             onOpenProject = { pid ->
                                 vm.openProject(pid)
@@ -198,7 +202,10 @@ class MainActivity : ComponentActivity() {
                             onRetryJob = { vm.retryLastFailedInstruction() },
                             onStartVoiceRecord = { vm.startVoiceRecording() },
                             onStopVoiceRecord = { vm.stopVoiceRecordingAndTranscribe() },
-                            onUpdateVoiceDraft = { vm.setVoiceTranscriptDraft(it) }
+                            onUpdateVoiceDraft = { vm.setVoiceTranscriptDraft(it) },
+                            onStabilizationModeChange = { vm.setEnhancementModes(stabilizationMode = it) },
+                            onQualityModeChange = { vm.setEnhancementModes(qualityEnhancementMode = it) },
+                            onClearSelectedTimestamps = { vm.clearSelectedTimestamps() }
                         )
                     }
                     composable("preview") {
@@ -211,7 +218,11 @@ class MainActivity : ComponentActivity() {
                             onDeleteVersion = { vid -> vm.deleteVersion(vid) },
                             onRefreshYouTubeAssistant = { vm.fetchYouTubeAssistant() },
                             onDownloadThumbnail = { url, style -> vm.saveThumbnailToGallery(url, style) },
-                            onExport = { nav.navigate("export") }
+                            onExport = { nav.navigate("export") },
+                            onUseCurrentTimestamp = { sec -> vm.captureCurrentPlaybackTimestamp(sec) },
+                            onSetStartTime = { sec -> vm.setSelectedStartTimestamp(sec) },
+                            onSetEndTime = { sec -> vm.setSelectedEndTimestamp(sec) },
+                            onClearSelectedTime = { vm.clearSelectedTimestamps() }
                         )
                     }
                     composable(
@@ -263,6 +274,26 @@ class MainActivity : ComponentActivity() {
                             },
                             onDeleteAccount = {
                                 vm.deleteAccount {
+                                    nav.navigate("auth") { popUpTo(0) { inclusive = true } }
+                                }
+                            },
+                            onRefreshStorage = { vm.refreshDashboard() },
+                            onPreviewStorageClean = vm::previewStorageClean,
+                            onCleanStorage = vm::executeStorageClean,
+                            onUpdateProfile = vm::updateUserProfile,
+                            onChangePassword = vm::changePassword,
+                            onLogoutAllDevices = {
+                                vm.logoutAllDevices {
+                                    nav.navigate("auth") { popUpTo(0) { inclusive = true } }
+                                }
+                            },
+                            onPreviewClearAiMemory = vm::previewClearAiMemory,
+                            onClearAiMemory = vm::executeClearAiMemory,
+                            onPreviewDeletePersonalData = vm::previewDeletePersonalData,
+                            onDeletePersonalData = vm::executeDeletePersonalData,
+                            onPreviewDeleteAccount = vm::previewDeleteAccount,
+                            onDeleteAccountWithPassword = { pw ->
+                                vm.deleteAccountWithPassword(pw) {
                                     nav.navigate("auth") { popUpTo(0) { inclusive = true } }
                                 }
                             },

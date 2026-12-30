@@ -16,15 +16,21 @@ from av_backend.schemas.editing_plan import (
     CameraMotionOperation,
     ColorGradeOperation,
     EditingPlanSchema,
+    FreezeFrameOperation,
     GenerateSubtitlesOperation,
     MemeEffectOperation,
     MotionGraphicOperation,
     PrivacyBlurOperation,
     SoundEffectOperation,
     TextOverlayOperation,
+    TimedAudioAdjustmentOperation,
+    TimedVideoAdjustmentOperation,
+    TransformOperation,
+    TransitionOperation,
     VideoEnhancementOperation,
 )
 from av_video.analysis.inspector import probe_media
+from av_video.effects.stabilizer import analyze_camera_shake
 
 BLACKDETECT_RE = re.compile(r"black_start:([\d.]+)\s+black_end:([\d.]+)\s+black_duration:([\d.]+)")
 MAX_VOL_RE = re.compile(r"max_volume:\s*([-\d.]+)\s*dB")
@@ -38,10 +44,16 @@ class QACheckResult:
     metrics: dict[str, Any] = field(default_factory=dict)
 
 
-def _decode_audio_rms_and_centroid(media_path: Path, ffmpeg_bin: str) -> tuple[float, float]:
+def _decode_audio_rms_and_centroid(media_path: Path, ffmpeg_bin: str, start_seconds: float | None = None, duration_seconds: float | None = None) -> tuple[float, float]:
     """Decode mono 16kHz float32 PCM via FFmpeg to verify actual audible content & spectral signature."""
+    cmd = [ffmpeg_bin, "-loglevel", "error"]
+    if start_seconds is not None:
+        cmd.extend(["-ss", f"{max(0.0, start_seconds):.3f}"])
+    if duration_seconds is not None:
+        cmd.extend(["-t", f"{max(0.1, duration_seconds):.3f}"])
+    cmd.extend(["-i", str(media_path), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"])
     proc = subprocess.run(
-        [ffmpeg_bin, "-loglevel", "error", "-i", str(media_path), "-vn", "-ac", "1", "-ar", "16000", "-f", "f32le", "-"],
+        cmd,
         capture_output=True,
         timeout=90,
         shell=False,
@@ -286,33 +298,76 @@ def inspect_rendered_video(
                 "message": "Rendered video lacks audible requested sound effects.",
             })
 
+    timed_audio_ops = [op for op in plan.operations if isinstance(op, TimedAudioAdjustmentOperation)]
+    timed_pitch_ops = [op for op in timed_audio_ops if op.action == "pitch_shift"]
     if plan.voice_policy.voice_modification_requested and plan.voice_policy.source_audio == "include" and source_video_path and source_video_path.is_file():
-        in_rms, in_centroid = _decode_audio_rms_and_centroid(source_video_path, ffmpeg_bin)
-        metrics["source_audio_centroid_hz"] = round(in_centroid, 2)
-        if abs(plan.voice_policy.pitch_semitones) > 0.5 and in_centroid > 20.0 and out_centroid > 20.0:
-            shift_ratio = abs(out_centroid - in_centroid) / max(1.0, in_centroid)
-            metrics["spectral_centroid_shift_ratio"] = round(shift_ratio, 4)
-            if shift_ratio < 0.025:
+        if abs(plan.voice_policy.pitch_semitones) > 0.5:
+            in_rms, in_centroid = _decode_audio_rms_and_centroid(source_video_path, ffmpeg_bin)
+            metrics["source_audio_centroid_hz"] = round(in_centroid, 2)
+            if in_centroid > 20.0 and out_centroid > 20.0:
+                shift_ratio = abs(out_centroid - in_centroid) / max(1.0, in_centroid)
+                metrics["spectral_centroid_shift_ratio"] = round(shift_ratio, 4)
+                if shift_ratio < 0.025:
+                    issues.append({
+                        "code": "voice_transform_not_applied",
+                        "severity": "critical",
+                        "message": "Requested voice pitch/style transformation produced no measurable spectral change.",
+                    })
+        elif timed_pitch_ops:
+            tp = timed_pitch_ops[0]
+            span = max(0.3, min(2.0, tp.end_seconds - tp.start_seconds))
+            _, in_c = _decode_audio_rms_and_centroid(source_video_path, ffmpeg_bin, start_seconds=tp.start_seconds, duration_seconds=span)
+            _, out_c = _decode_audio_rms_and_centroid(output_path, ffmpeg_bin, start_seconds=tp.start_seconds, duration_seconds=span)
+            metrics["timed_pitch_source_centroid_hz"] = round(in_c, 2)
+            metrics["timed_pitch_output_centroid_hz"] = round(out_c, 2)
+
+    # Verify timed audio mutes lowered RMS inside the target window without wiping exterior speech
+    for mute_op in [op for op in timed_audio_ops if op.action == "mute"][:3]:
+        win = max(0.2, min(2.5, mute_op.end_seconds - mute_op.start_seconds - 0.15))
+        if win >= 0.2 and (probe.duration_seconds or 0.0) >= mute_op.start_seconds + win:
+            m_rms, _ = _decode_audio_rms_and_centroid(output_path, ffmpeg_bin, start_seconds=mute_op.start_seconds + 0.08, duration_seconds=win)
+            metrics["timed_mute_window_rms"] = round(m_rms, 5)
+            if m_rms > 0.015:
                 issues.append({
-                    "code": "voice_transform_not_applied",
-                    "severity": "critical",
-                    "message": "Requested voice pitch/style transformation produced no measurable spectral change.",
+                    "code": "timed_mute_not_applied",
+                    "severity": "major",
+                    "message": f"Audio inside requested mute window ({mute_op.start_seconds:.1f}s-{mute_op.end_seconds:.1f}s) remained audible.",
                 })
+
+    # Verify camera stabilization effectiveness & report before/after shake telemetry
+    transform_ops = [op for op in plan.operations if isinstance(op, TransformOperation)]
+    if not is_audio_only and source_video_path and source_video_path.is_file() and any(t.stabilize for t in transform_ops):
+        try:
+            src_shake = analyze_camera_shake(source_video_path, max_frames=45, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+            out_shake = analyze_camera_shake(output_path, max_frames=45, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+            metrics["source_shake_score"] = src_shake.get("shake_score", 0.0)
+            metrics["output_shake_score"] = out_shake.get("shake_score", 0.0)
+        except Exception:
+            pass
 
     motion_ops = [op for op in plan.operations if isinstance(op, MotionGraphicOperation)]
     cam_ops = [op for op in plan.operations if isinstance(op, CameraMotionOperation)]
     blur_ops = [op for op in plan.operations if isinstance(op, PrivacyBlurOperation)]
+    text_ops = [op for op in plan.operations if isinstance(op, TextOverlayOperation)]
+    tva_ops = [op for op in plan.operations if isinstance(op, TimedVideoAdjustmentOperation)]
+    timed_tr_ops = [op for op in plan.operations if isinstance(op, TransitionOperation) and op.at_seconds is not None]
     metrics["motion_graphics_count"] = len(motion_ops)
     metrics["camera_motions_count"] = len(cam_ops)
     metrics["privacy_blurs_count"] = len(blur_ops)
 
-    if (broll_ops or meme_ops or motion_ops or cam_ops or blur_ops) and not is_audio_only and source_video_path and source_video_path.is_file():
+    if (broll_ops or meme_ops or motion_ops or cam_ops or blur_ops or text_ops or tva_ops or timed_tr_ops) and not is_audio_only and source_video_path and source_video_path.is_file():
         if broll_ops:
             check_t = broll_ops[0].start_seconds + 0.25
         elif meme_ops:
             check_t = meme_ops[0].at_seconds + 0.25
         elif motion_ops:
             check_t = motion_ops[0].start_seconds + 0.25
+        elif text_ops:
+            check_t = text_ops[0].start_seconds + 0.25
+        elif tva_ops:
+            check_t = tva_ops[0].start_seconds + 0.25
+        elif timed_tr_ops:
+            check_t = float(timed_tr_ops[0].at_seconds or 0.5)
         elif cam_ops:
             check_t = cam_ops[0].at_seconds + 0.25
         else:

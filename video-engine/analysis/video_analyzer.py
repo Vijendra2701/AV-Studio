@@ -12,6 +12,7 @@ from typing import Any
 import numpy as np
 
 from av_video.analysis.inspector import probe_media
+from av_video.effects.stabilizer import analyze_camera_shake
 
 logger = logging.getLogger(__name__)
 
@@ -82,6 +83,104 @@ def _is_duplicate_scene(
     )
     seen_sigs.append((rep_hash, avg_bright, primary_color))
     return matched
+
+
+def _estimate_noise_mad(gray: np.ndarray) -> float:
+    """Estimate spatial noise sigma using fast 3x3 smoothing residual median absolute deviation."""
+    g = gray.astype(np.float32)
+    if g.shape[0] < 5 or g.shape[1] < 5:
+        return 0.0
+    smooth = (
+        g[:-2, :-2] + g[:-2, 1:-1] + g[:-2, 2:]
+        + g[1:-1, :-2] + g[1:-1, 1:-1] + g[1:-1, 2:]
+        + g[2:, :-2] + g[2:, 1:-1] + g[2:, 2:]
+    ) / 9.0
+    residual = g[1:-1, 1:-1] - smooth
+    mad = float(np.median(np.abs(residual - np.median(residual))))
+    return round(mad / 0.6745, 2)
+
+
+def _compute_quality_profile(
+    *,
+    width: int,
+    height: int,
+    brightness_samples: list[float],
+    sharpness_samples: list[float],
+    texture_stds: list[float],
+    noise_sigmas: list[float],
+    overexposed_ratios: list[float],
+    underexposed_ratios: list[float],
+    rgb_means: list[tuple[float, float, float]],
+    shake_info: dict[str, Any],
+    has_faces: bool,
+) -> dict[str, Any]:
+    avg_bright = float(np.mean(brightness_samples)) if brightness_samples else 110.0
+    avg_sharp = float(np.mean(sharpness_samples)) if sharpness_samples else 120.0
+    avg_std = float(np.mean(texture_stds)) if texture_stds else 20.0
+    avg_noise = float(np.mean(noise_sigmas)) if noise_sigmas else 0.0
+    avg_over = float(np.mean(overexposed_ratios)) if overexposed_ratios else 0.0
+    avg_under = float(np.mean(underexposed_ratios)) if underexposed_ratios else 0.0
+
+    # Flicker: alternating frame brightness oscillations
+    flicker_score = 0.0
+    if len(brightness_samples) >= 4:
+        b = np.asarray(brightness_samples, dtype=np.float32)
+        d2 = np.abs(np.diff(b, n=2))
+        flicker_score = round(float(min(1.0, np.mean(d2) / 14.0)), 3)
+
+    needs_low_light = avg_bright < 58.0 or avg_under > 0.35
+    needs_highlight_recovery = avg_over > 0.14 or avg_bright > 215.0
+    # Flat uniform cards (avg_std < 4) are not flagged as blurred camera video
+    needs_deblur = avg_std >= 4.0 and avg_sharp < 52.0
+    needs_denoise = avg_noise >= 6.5 and avg_sharp < 350.0
+    needs_flicker = flicker_score >= 0.45
+    needs_upscale = 0 < max(width, height) < 960
+
+    wb_rs, wb_gs, wb_bs = 0.0, 0.0, 0.0
+    needs_wb = False
+    if rgb_means:
+        rm = float(np.mean([c[0] for c in rgb_means]))
+        gm = float(np.mean([c[1] for c in rgb_means]))
+        bm = float(np.mean([c[2] for c in rgb_means]))
+        avg_rgb = (rm + gm + bm) / 3.0
+        max_cast = max(abs(rm - gm), abs(bm - gm))
+        # Avoid fighting intentional solid-color backgrounds or warm golden-hour scenes
+        if 14.0 <= max_cast <= 42.0 and avg_std >= 10.0 and 45.0 <= avg_rgb <= 210.0:
+            needs_wb = True
+            wb_rs = round(max(-0.08, min(0.08, (avg_rgb - rm) / 600.0)), 3)
+            wb_gs = round(max(-0.06, min(0.06, (avg_rgb - gm) / 700.0)), 3)
+            wb_bs = round(max(-0.08, min(0.08, (avg_rgb - bm) / 600.0)), 3)
+
+    defect_count = sum([
+        bool(needs_low_light),
+        bool(needs_highlight_recovery),
+        bool(needs_deblur),
+        bool(needs_denoise),
+        bool(needs_flicker),
+        bool(shake_info.get("is_shaky")),
+    ])
+    overall = "poor" if defect_count >= 2 else ("moderate" if defect_count == 1 or needs_wb else "high")
+
+    return {
+        "overall_quality": overall,
+        "avg_brightness": round(avg_bright, 2),
+        "avg_sharpness": round(avg_sharp, 2),
+        "noise_sigma": round(avg_noise, 2),
+        "flicker_score": flicker_score,
+        "overexposed_ratio": round(avg_over, 3),
+        "underexposed_ratio": round(avg_under, 3),
+        "needs_denoise": needs_denoise,
+        "needs_deblur": needs_deblur,
+        "needs_low_light": needs_low_light,
+        "needs_highlight_recovery": needs_highlight_recovery,
+        "needs_flicker_reduction": needs_flicker,
+        "needs_white_balance": needs_wb,
+        "needs_upscale": needs_upscale,
+        "wb_rs": wb_rs,
+        "wb_gs": wb_gs,
+        "wb_bs": wb_bs,
+        "has_faces": has_faces,
+    }
 
 
 def _laplacian_variance(gray: np.ndarray) -> float:
@@ -195,11 +294,17 @@ def analyze_video_content(
     fps = float(probe.fps or 30.0)
 
     if _CV2_AVAILABLE:
-        return _analyze_with_cv2(file_path, total_duration, width, height, fps, sample_fps, max_sampled_frames)
+        base = _analyze_with_cv2(file_path, total_duration, width, height, fps, sample_fps, max_sampled_frames)
+    else:
+        base = _analyze_with_ffmpeg_numpy(
+            file_path, total_duration, width, height, fps, sample_fps, max_sampled_frames, ffmpeg_bin, ffprobe_bin
+        )
 
-    return _analyze_with_ffmpeg_numpy(
-        file_path, total_duration, width, height, fps, sample_fps, max_sampled_frames, ffmpeg_bin, ffprobe_bin
-    )
+    shake_info = analyze_camera_shake(file_path, ffmpeg_bin=ffmpeg_bin, ffprobe_bin=ffprobe_bin)
+    base["stabilization_profile"] = shake_info
+    if shake_info.get("is_shaky"):
+        base["quality_flags"]["has_shaky_scenes"] = True
+    return base
 
 
 def _analyze_with_ffmpeg_numpy(
@@ -225,6 +330,7 @@ def _analyze_with_ffmpeg_numpy(
     scenes_out: list[SceneInsight] = []
     seen_sigs: list[tuple[int, float, str]] = []
     all_colors: list[str] = []
+    g_bright, g_sharp, g_std, g_noise, g_over, g_under, g_rgb = [], [], [], [], [], [], []
 
     for idx, (start_s, end_s) in enumerate(scene_ranges):
         dur = max(0.1, round(end_s - start_s, 3))
@@ -232,15 +338,26 @@ def _analyze_with_ffmpeg_numpy(
         if not frames_in_scene and sampled:
             frames_in_scene = [sampled[min(len(sampled) - 1, idx)][1]]
 
-        bright_vals, sharp_vals, motion_vals = [], [], []
+        bright_vals, sharp_vals, motion_vals, std_vals = [], [], [], []
         prev_gray = None
         rep_hash = None
         scene_colors: list[str] = []
 
         for rgb in frames_in_scene:
             gray = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]).astype(np.uint8)
-            bright_vals.append(float(np.mean(gray)))
-            sharp_vals.append(_laplacian_variance(gray))
+            bm = float(np.mean(gray))
+            shv = _laplacian_variance(gray)
+            sdv = float(np.std(gray))
+            bright_vals.append(bm)
+            sharp_vals.append(shv)
+            std_vals.append(sdv)
+            g_bright.append(bm)
+            g_sharp.append(shv)
+            g_std.append(sdv)
+            g_noise.append(_estimate_noise_mad(gray))
+            g_over.append(float(np.mean(gray > 242)))
+            g_under.append(float(np.mean(gray < 28)))
+            g_rgb.append((float(np.mean(rgb[:, :, 0])), float(np.mean(rgb[:, :, 1])), float(np.mean(rgb[:, :, 2]))))
             if prev_gray is not None:
                 motion_vals.append(float(np.mean(np.abs(gray.astype(np.float32) - prev_gray.astype(np.float32)))))
             prev_gray = gray
@@ -250,10 +367,11 @@ def _analyze_with_ffmpeg_numpy(
 
         avg_bright = round(float(np.mean(bright_vals)) if bright_vals else 100.0, 2)
         avg_sharp = round(float(np.mean(sharp_vals)) if sharp_vals else 100.0, 2)
+        avg_std = float(np.mean(std_vals)) if std_vals else 20.0
         avg_motion = round(float(np.mean(motion_vals)) if motion_vals else 0.0, 2)
         is_black = avg_bright < 12.0
         is_dark = avg_bright < 52.0
-        is_blurry = avg_sharp < 35.0
+        is_blurry = avg_std >= 4.0 and avg_sharp < 42.0
         is_shaky = avg_motion > 28.0
         is_dup = _is_duplicate_scene(rep_hash, avg_bright, scene_colors, seen_sigs)
 
@@ -292,6 +410,19 @@ def _analyze_with_ffmpeg_numpy(
         )
 
     avg_shot_dur = round(sum(s.duration_seconds for s in scenes_out) / max(1, len(scenes_out)), 2)
+    q_prof = _compute_quality_profile(
+        width=width,
+        height=height,
+        brightness_samples=g_bright,
+        sharpness_samples=g_sharp,
+        texture_stds=g_std,
+        noise_sigmas=g_noise,
+        overexposed_ratios=g_over,
+        underexposed_ratios=g_under,
+        rgb_means=g_rgb,
+        shake_info={},
+        has_faces=False,
+    )
     return {
         "duration_seconds": total_duration,
         "width": width,
@@ -301,13 +432,18 @@ def _analyze_with_ffmpeg_numpy(
         "avg_shot_duration_seconds": avg_shot_dur,
         "safe_subtitle_zone": "bottom",
         "has_faces": False,
+        "smile_timestamps": [],
         "color_palette": list(dict.fromkeys(all_colors))[:6],
+        "quality_profile": q_prof,
         "quality_flags": {
             "has_dark_scenes": any(s.is_dark for s in scenes_out),
             "has_blurry_scenes": any(s.is_blurry for s in scenes_out),
             "has_shaky_scenes": any(s.is_shaky for s in scenes_out),
             "has_black_frames": any(s.is_black_frame for s in scenes_out),
             "has_duplicate_scenes": any(s.is_duplicate for s in scenes_out),
+            "has_overexposed_scenes": q_prof["needs_highlight_recovery"],
+            "has_noisy_scenes": q_prof["needs_denoise"],
+            "has_flicker": q_prof["needs_flicker_reduction"],
         },
         "scenes": [asdict(s) for s in scenes_out],
     }
@@ -340,12 +476,16 @@ def _analyze_with_cv2(
 
     face_cascade_path = Path(cv2.data.haarcascades) / "haarcascade_frontalface_default.xml"
     face_cascade = cv2.CascadeClassifier(str(face_cascade_path)) if face_cascade_path.exists() else None
+    smile_cascade_path = Path(cv2.data.haarcascades) / "haarcascade_smile.xml"
+    smile_cascade = cv2.CascadeClassifier(str(smile_cascade_path)) if smile_cascade_path.exists() else None
 
     cap = cv2.VideoCapture(str(file_path))
     scenes_out: list[SceneInsight] = []
     seen_sigs: list[tuple[int, float, str]] = []
     all_colors: list[str] = []
     face_y_positions: list[float] = []
+    smile_timestamps: list[float] = []
+    g_bright, g_sharp, g_std, g_noise, g_over, g_under, g_rgb = [], [], [], [], [], [], []
 
     try:
         for idx, (start_s, end_s) in enumerate(scene_ranges):
@@ -353,7 +493,7 @@ def _analyze_with_cv2(
             num_samples = max(2, min(12, int(dur * sample_fps), max(2, max_sampled_frames // max(1, len(scene_ranges)))))
             sample_times = np.linspace(start_s + 0.05, max(start_s + 0.06, end_s - 0.05), num_samples)
 
-            brightness_vals, sharpness_vals, motion_vals = [], [], []
+            brightness_vals, sharpness_vals, motion_vals, std_vals = [], [], [], []
             face_centers_x, face_centers_y = [], []
             scene_colors: list[str] = []
             prev_gray = None
@@ -370,8 +510,19 @@ def _analyze_with_cv2(
                     frame = cv2.resize(frame, (max(32, int(w * scale)), max(32, int(h * scale))))
 
                 gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-                brightness_vals.append(float(np.mean(gray)))
-                sharpness_vals.append(float(cv2.Laplacian(gray, cv2.CV_64F).var()))
+                bm = float(np.mean(gray))
+                shv = float(cv2.Laplacian(gray, cv2.CV_64F).var())
+                sdv = float(np.std(gray))
+                brightness_vals.append(bm)
+                sharpness_vals.append(shv)
+                std_vals.append(sdv)
+                g_bright.append(bm)
+                g_sharp.append(shv)
+                g_std.append(sdv)
+                g_noise.append(_estimate_noise_mad(gray))
+                g_over.append(float(np.mean(gray > 242)))
+                g_under.append(float(np.mean(gray < 28)))
+                g_rgb.append((float(np.mean(frame[:, :, 2])), float(np.mean(frame[:, :, 1])), float(np.mean(frame[:, :, 0]))))
                 if prev_gray is not None:
                     motion_vals.append(float(np.mean(cv2.absdiff(gray, prev_gray))))
                 prev_gray = gray
@@ -388,17 +539,32 @@ def _analyze_with_cv2(
                         face_centers_x.append(cx)
                         face_centers_y.append(cy)
                         face_y_positions.append(cy)
+                        if smile_cascade is not None and fh > 20:
+                            face_roi = gray[fy + fh // 2 : fy + fh, fx : fx + fw]
+                            if face_roi.size > 0:
+                                smiles = smile_cascade.detectMultiScale(face_roi, scaleFactor=1.5, minNeighbors=14, minSize=(16, 10))
+                                if len(smiles) > 0:
+                                    smile_timestamps.append(round(float(t), 2))
+                if not face_centers_x:
+                    # Fallback saliency centroid for non-face product/object tracking
+                    edges = cv2.Canny(gray, 50, 140)
+                    ys, xs = np.nonzero(edges)
+                    if len(xs) > 40:
+                        gh, gw = gray.shape[:2]
+                        face_centers_x.append(float(np.mean(xs)) / max(1, gw))
+                        face_centers_y.append(float(np.mean(ys)) / max(1, gh))
 
             avg_bright = round(float(np.mean(brightness_vals)) if brightness_vals else 0.0, 2)
             avg_sharp = round(float(np.mean(sharpness_vals)) if sharpness_vals else 0.0, 2)
+            avg_std = float(np.mean(std_vals)) if std_vals else 20.0
             avg_motion = round(float(np.mean(motion_vals)) if motion_vals else 0.0, 2)
-            has_face = len(face_centers_x) > 0
+            has_face = bool(face_y_positions)
             cx = round(float(np.mean(face_centers_x)) if face_centers_x else 0.5, 3)
             cy = round(float(np.mean(face_centers_y)) if face_centers_y else 0.5, 3)
 
             is_black = avg_bright < 12.0
             is_dark = avg_bright < 52.0
-            is_blurry = avg_sharp < 45.0
+            is_blurry = avg_std >= 4.0 and avg_sharp < 45.0
             is_shaky = avg_motion > 28.0
             is_dup = _is_duplicate_scene(rep_hash, avg_bright, scene_colors, seen_sigs)
 
@@ -449,6 +615,19 @@ def _analyze_with_cv2(
         safe_subtitle_zone = "top"
 
     avg_shot_dur = round(sum(s.duration_seconds for s in scenes_out) / max(1, len(scenes_out)), 2)
+    q_prof = _compute_quality_profile(
+        width=width,
+        height=height,
+        brightness_samples=g_bright,
+        sharpness_samples=g_sharp,
+        texture_stds=g_std,
+        noise_sigmas=g_noise,
+        overexposed_ratios=g_over,
+        underexposed_ratios=g_under,
+        rgb_means=g_rgb,
+        shake_info={},
+        has_faces=bool(face_y_positions),
+    )
     return {
         "duration_seconds": total_duration,
         "width": width,
@@ -458,13 +637,18 @@ def _analyze_with_cv2(
         "avg_shot_duration_seconds": avg_shot_dur,
         "safe_subtitle_zone": safe_subtitle_zone,
         "has_faces": bool(face_y_positions),
+        "smile_timestamps": sorted(set(smile_timestamps))[:20],
         "color_palette": list(dict.fromkeys(all_colors))[:6],
+        "quality_profile": q_prof,
         "quality_flags": {
             "has_dark_scenes": any(s.is_dark for s in scenes_out),
             "has_blurry_scenes": any(s.is_blurry for s in scenes_out),
             "has_shaky_scenes": any(s.is_shaky for s in scenes_out),
             "has_black_frames": any(s.is_black_frame for s in scenes_out),
             "has_duplicate_scenes": any(s.is_duplicate for s in scenes_out),
+            "has_overexposed_scenes": q_prof["needs_highlight_recovery"],
+            "has_noisy_scenes": q_prof["needs_denoise"],
+            "has_flicker": q_prof["needs_flicker_reduction"],
         },
         "scenes": [asdict(s) for s in scenes_out],
     }

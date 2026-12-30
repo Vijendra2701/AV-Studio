@@ -65,7 +65,10 @@ fun AiChatScreen(
     onRetryJob: () -> Unit,
     onStartVoiceRecord: () -> Unit,
     onStopVoiceRecord: () -> Unit,
-    onUpdateVoiceDraft: (String) -> Unit
+    onUpdateVoiceDraft: (String) -> Unit,
+    onStabilizationModeChange: (String) -> Unit = {},
+    onQualityModeChange: (String) -> Unit = {},
+    onClearSelectedTimestamps: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var commandText by remember { mutableStateOf("") }
@@ -279,7 +282,40 @@ fun AiChatScreen(
                         onChange = { internetOptions = it },
                         defaultExpanded = false
                     )
+                    VideoEnhancementControlsCard(
+                        stabilizationMode = state.stabilizationMode,
+                        onStabilizationChange = onStabilizationModeChange,
+                        qualityMode = state.qualityEnhancementMode,
+                        onQualityChange = onQualityModeChange,
+                        defaultExpanded = false
+                    )
                     AudioChoice(choice, { choice = it }) { picker.launch(arrayOf("audio/*")) }
+                    if (state.currentPlaybackSeconds != null || state.selectedStartSeconds != null || state.selectedEndSeconds != null) {
+                        val stampLabel = when {
+                            state.selectedStartSeconds != null && state.selectedEndSeconds != null ->
+                                "Selected range: ${formatTimestampSec(state.selectedStartSeconds)} – ${formatTimestampSec(state.selectedEndSeconds)}"
+                            state.selectedStartSeconds != null ->
+                                "Start timestamp: ${formatTimestampSec(state.selectedStartSeconds)}"
+                            else -> "Captured playback time: ${formatTimestampSec(state.currentPlaybackSeconds)}"
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(stampLabel, style = MaterialTheme.typography.labelMedium, color = VioletAccent)
+                            TextButton(onClick = onClearSelectedTimestamps) { Text("Clear Time") }
+                        }
+                    } else if (state.projectVersions.isNotEmpty()) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("Pause Preview at any frame to edit \"here\"", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            TextButton(onClick = onOpenPreview) { Text("Pick Timestamp") }
+                        }
+                    }
                     if (missingSong) {
                         Text("Attach an audio file or enable Internet search.", color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.labelSmall)
                     } else if (choice == "song") {

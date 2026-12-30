@@ -1,8 +1,11 @@
 package com.avstudio.app
 
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
@@ -190,6 +193,96 @@ fun MediaLicencesCard(licences: List<MediaLicenceRecordDto>) {
                     Text("Source: ${rec.downloadSource} • By ${rec.creator}", style = MaterialTheme.typography.bodySmall)
                     if (rec.notes.isNotBlank()) {
                         Text(rec.notes, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+            }
+        }
+    }
+}
+
+val STABILIZATION_MODES: List<Pair<String, String>> = listOf(
+    "off" to "Off",
+    "auto" to "Auto (Default)",
+    "low" to "Low",
+    "medium" to "Medium",
+    "high" to "High",
+    "maximum" to "Maximum"
+)
+
+val QUALITY_ENHANCEMENT_MODES: List<Pair<String, String>> = listOf(
+    "off" to "Off",
+    "auto" to "Auto (Default)",
+    "high" to "High Quality",
+    "maximum" to "Maximum Quality"
+)
+
+fun formatTimestampSec(seconds: Double?): String {
+    if (seconds == null || seconds.isNaN() || seconds < 0.0) return "00:00.0"
+    val mins = (seconds / 60.0).toInt()
+    val rem = seconds - (mins * 60)
+    return String.format("%02d:%04.1f", mins, rem)
+}
+
+@Composable
+fun VideoEnhancementControlsCard(
+    stabilizationMode: String,
+    onStabilizationChange: (String) -> Unit,
+    qualityMode: String,
+    onQualityChange: (String) -> Unit,
+    defaultExpanded: Boolean = false
+) {
+    var expanded by remember { mutableStateOf(defaultExpanded) }
+    val stabLabel = STABILIZATION_MODES.firstOrNull { it.first == stabilizationMode }?.second ?: "Auto (Default)"
+    val qualLabel = QUALITY_ENHANCEMENT_MODES.firstOrNull { it.first == qualityMode }?.second ?: "Auto (Default)"
+
+    OutlinedCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(12.dp)) {
+        Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Default.AutoFixHigh, null, tint = VioletAccent, modifier = Modifier.size(18.dp))
+                    Text(
+                        "Stabilisation: $stabLabel • Quality: $qualLabel",
+                        style = MaterialTheme.typography.labelMedium
+                    )
+                }
+                TextButton(onClick = { expanded = !expanded }) {
+                    Text(if (expanded) "Hide" else "Enhance")
+                    Icon(if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore, null)
+                }
+            }
+            if (expanded) {
+                Text("Video Stabilisation", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    STABILIZATION_MODES.forEach { (id, label) ->
+                        FilterChip(
+                            selected = stabilizationMode == id,
+                            onClick = { onStabilizationChange(id) },
+                            label = { Text(label) }
+                        )
+                    }
+                }
+                Text("Video Quality Enhancement", style = MaterialTheme.typography.labelMedium)
+                Row(
+                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    QUALITY_ENHANCEMENT_MODES.forEach { (id, label) ->
+                        FilterChip(
+                            selected = qualityMode == id,
+                            onClick = { onQualityChange(id) },
+                            label = { Text(label) }
+                        )
                     }
                 }
             }

@@ -201,6 +201,34 @@ async def revoke_session(db: AsyncSession, user: User, session_id: str | None = 
     await db.commit()
 
 
+async def revoke_all_sessions(db: AsyncSession, user: User) -> int:
+    now = datetime.now(timezone.utc)
+    sessions = (
+        await db.scalars(select(UserSession).where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None)))
+    ).all()
+    for s in sessions:
+        s.revoked_at = now
+    await record_audit(db, "auth.logout_all", "session", user_id=user.id, details={"revoked_count": len(sessions)})
+    await db.commit()
+    return len(sessions)
+
+
+async def change_user_password(db: AsyncSession, user: User, current_password: str, new_password: str, keep_session_id: str | None = None) -> None:
+    if not verify_password(current_password, user.password_hash):
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Current password is incorrect.")
+    user.password_hash = hash_password(new_password)
+    now = datetime.now(timezone.utc)
+    sessions = (
+        await db.scalars(select(UserSession).where(UserSession.user_id == user.id, UserSession.revoked_at.is_(None)))
+    ).all()
+    for s in sessions:
+        if keep_session_id and s.id == keep_session_id:
+            continue
+        s.revoked_at = now
+    await record_audit(db, "auth.password_changed", "user", user_id=user.id, resource_id=user.id)
+    await db.commit()
+
+
 async def request_password_reset(db: AsyncSession, email: str) -> str | None:
     normalized_email = email.strip().lower()
     user = await db.scalar(select(User).where(User.email == normalized_email, User.is_active.is_(True)))

@@ -86,6 +86,11 @@ class EditInstructionRequest(BaseModel):
     audio_preference: str | None = None
     editing_style: str | None = None
     generate_youtube_package: bool = False
+    stabilization_mode: Literal["off", "auto", "low", "medium", "high", "maximum"] = "auto"
+    quality_enhancement_mode: Literal["off", "auto", "high", "maximum"] = "auto"
+    current_playback_seconds: float | None = Field(default=None, ge=0.0)
+    selected_start_seconds: float | None = Field(default=None, ge=0.0)
+    selected_end_seconds: float | None = Field(default=None, gt=0.0)
     client_request_id: str | None = Field(default=None, max_length=64)
 
 
@@ -322,3 +327,26 @@ class AppUpdateInfoResponse(BaseModel):
     lite_apk_download_url: str
     expected_signing_sha256: str
     release_page_url: str
+
+
+class ProjectCleanupRequest(BaseModel):
+    scope: Literal["selected", "failed", "completed", "cancelled", "all"] = "selected"
+    action: Literal["clear_chats", "delete_projects"] = "delete_projects"
+    project_ids: list[str] = Field(default_factory=list)
+    dry_run: bool = False
+
+
+class StorageCleanRequest(BaseModel):
+    category: Literal[
+        "uploaded_videos",
+        "uploaded_images",
+        "uploaded_audio",
+        "ai_generated_media",
+        "edited_videos",
+        "failed_project_files",
+        "temporary_files",
+        "cache",
+        "unused_storage",
+        "all_storage",
+    ]
+    dry_run: bool = False

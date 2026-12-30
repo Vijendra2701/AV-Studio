@@ -6,6 +6,16 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+from av_ai.agents.timeline_parser import (
+    AT_TIME_RE,
+    FIRST_X_RE,
+    FOR_DUR_RE,
+    HERE_MARKERS_RE,
+    HINGLISH_RANGE_RE,
+    LAST_X_RE,
+    RANGE_WORD_PAT,
+    split_instruction_clauses,
+)
 from av_ai.providers.llm_provider import LLMProviderAdapter
 from av_backend.security.validation import sanitize_untrusted_text
 
@@ -95,6 +105,11 @@ class ParsedCommandIntent:
     echo_reduction: bool = False
     voice_eq_preset: str | None = None
     stabilize: bool = False
+    stabilization_mode: str = "auto"  # off | auto | low | medium | high | maximum
+    quality_enhancement_mode: str = "auto"  # off | auto | high | maximum
+    current_playback_seconds: float | None = None
+    selected_start_seconds: float | None = None
+    selected_end_seconds: float | None = None
     background_blur: bool = False
     reverse_playback: bool = False
     speed_multiplier: float | None = None
@@ -133,6 +148,26 @@ def _extract_duration_seconds(text: str) -> float | None:
         scrubbed,
         flags=re.IGNORECASE,
     )
+    scrubbed = re.sub(
+        r"\b(?:during\s+(?:the\s+)?|in\s+(?:the\s+)?|for\s+(?:the\s+)?)(?:last|first|opening|ending|aakhri|aakhiri|shuru\s+ke)\s+\d+(?:\.\d+)?\s*[-\s]?(?:seconds|second|sec|secs|s|सेकंड)\b",
+        " ",
+        scrubbed,
+        flags=re.IGNORECASE,
+    )
+    scrubbed = re.sub(
+        r"\b(?:for|duration(?:\s+of)?)\s+\d+(?:\.\d+)?\s*[-\s]?(?:milliseconds?|ms|minutes?|mins?|seconds?|secs?|s|सेकंड)\b",
+        " ",
+        scrubbed,
+        flags=re.IGNORECASE,
+    )
+    scrubbed = re.sub(
+        RANGE_WORD_PAT,
+        " ",
+        scrubbed,
+        flags=re.IGNORECASE,
+    )
+    scrubbed = HINGLISH_RANGE_RE.sub(" ", scrubbed)
+    scrubbed = AT_TIME_RE.sub(" ", scrubbed)
     scrubbed = re.sub(
         r"\b(?:at|around|after|before|from|until|till)\s+\d+(?:\.\d+)?\s*[-\s]?(?:seconds|second|sec|secs|s)\b",
         " ",
@@ -185,10 +220,43 @@ class CommandUnderstandingAgent:
         audio_preference: str | None = None,
         explicit_editing_style: str | None = None,
         generate_youtube_package: bool = False,
+        stabilization_mode: str = "auto",
+        quality_enhancement_mode: str = "auto",
+        current_playback_seconds: float | None = None,
+        selected_start_seconds: float | None = None,
+        selected_end_seconds: float | None = None,
     ) -> ParsedCommandIntent:
         safe_text = sanitize_untrusted_text(instruction, max_length=3500)
         low = safe_text.lower()
         lang = detect_command_language(safe_text)
+
+        valid_stab = {"off", "auto", "low", "medium", "high", "maximum"}
+        valid_qual = {"off", "auto", "high", "maximum"}
+        norm_stab = stabilization_mode.strip().lower() if stabilization_mode else "auto"
+        norm_qual = quality_enhancement_mode.strip().lower() if quality_enhancement_mode else "auto"
+        if norm_stab not in valid_stab:
+            norm_stab = "auto"
+        if norm_qual not in valid_qual:
+            norm_qual = "auto"
+
+        # Explicit natural-language mode overrides beat UI selector defaults
+        if re.search(r"\b(?:no|disable|turn\s+off|without)\s+(?:video\s+)?stabili[sz]ation\b|\bstabili[sz]ation\s+off\b", low):
+            norm_stab = "off"
+        elif re.search(r"\bmax(?:imum)?\s+(?:video\s+)?stabili[sz]ation\b", low):
+            norm_stab = "maximum"
+        elif re.search(r"\bhigh\s+(?:video\s+)?stabili[sz]ation\b", low):
+            norm_stab = "high"
+        elif re.search(r"\bmedium\s+(?:video\s+)?stabili[sz]ation\b", low):
+            norm_stab = "medium"
+        elif re.search(r"\b(?:low|light)\s+(?:video\s+)?stabili[sz]ation\b", low):
+            norm_stab = "low"
+
+        if re.search(r"\b(?:no|disable|turn\s+off|without)\s+(?:video\s+)?(?:quality\s+)?enhancement\b|\bquality\s+(?:enhancement\s+)?off\b", low):
+            norm_qual = "off"
+        elif re.search(r"\bmax(?:imum)?\s+(?:video\s+)?quality\b", low):
+            norm_qual = "maximum"
+        elif re.search(r"\b(?:high\s+(?:video\s+)?quality|improve\s+(?:the\s+)?(?:video\s+)?quality|enhance\s+(?:video\s+)?quality)\b", low):
+            norm_qual = "high"
 
         intent = ParsedCommandIntent(
             raw_instruction=safe_text,
@@ -207,7 +275,32 @@ class CommandUnderstandingAgent:
             auto_sync_media=auto_sync_media,
             preserve_original_voice=preserve_original_voice_default,
             audio_preference=audio_preference or "follow_command",
+            stabilization_mode=norm_stab,
+            quality_enhancement_mode=norm_qual,
+            current_playback_seconds=current_playback_seconds,
+            selected_start_seconds=selected_start_seconds,
+            selected_end_seconds=selected_end_seconds,
         )
+
+        raw_clauses = split_instruction_clauses(safe_text)
+        def _is_scoped_clause(cl: str) -> bool:
+            c_low = cl.lower()
+            return bool(
+                re.search(RANGE_WORD_PAT, c_low, re.IGNORECASE)
+                or HINGLISH_RANGE_RE.search(c_low)
+                or AT_TIME_RE.search(c_low)
+                or LAST_X_RE.search(c_low)
+                or FIRST_X_RE.search(c_low)
+                or HERE_MARKERS_RE.search(c_low)
+                or re.search(r"\b(?:when|whenever|while|jab)\b", c_low)
+            )
+        unscoped_clauses = [
+            re.sub(r"\s+", " ", c.lower().replace("’", "'").replace("vocie", "voice").replace("chanage", "change"))
+            for c in raw_clauses
+            if not _is_scoped_clause(c)
+        ]
+        def _unscoped_has(pattern: str) -> bool:
+            return any(re.search(pattern, uc, re.IGNORECASE) for uc in unscoped_clauses)
 
         # Platform & Aspect Ratio (preserve "original" unless aspect ratio or vertical/widescreen platform explicitly requested)
         explicit_ar = re.search(r"\b(9:16|16:9|1:1|4:5|4:3|21:9)\b", low)
@@ -389,8 +482,8 @@ class CommandUnderstandingAgent:
             else:
                 intent.subtitle_language = "auto"
 
-        # Music & Volume
-        if any(k in low for k in ("music", "bgm", "background song", "गाना", "म्यूजिक")):
+        # Music & Volume (avoid turning timed BGM requests like "from 15 to 20 seconds add music" into whole-video music)
+        if _unscoped_has(r"\b(?:music|bgm|background song)\b|गाना|म्यूजिक"):
             intent.music_requested = True
             if any(k in low for k in ("softer", "lower", "quieter", "reduce", "kam", "slow", "dheeme", "soft")):
                 intent.music_volume_delta = "softer"
@@ -502,16 +595,16 @@ class CommandUnderstandingAgent:
             intent.flip_vertical = True
         if "60 fps" in low or "60fps" in low or "smooth frame" in low:
             intent.frame_interpolate_fps = 60.0
-        if re.search(r"\b(?:stabilize|stabilise|deshake|remove\s+shake|fix\s+shak[ey])\b", low):
+        if _unscoped_has(r"\b(?:stabilize|stabilise|deshake|remove\s+shake|fix\s+shak[ey]|stabili[sz]ation)\b") and intent.stabilization_mode != "off":
             intent.stabilize = True
-        if any(k in low for k in ("background blur", "blur background", "portrait blur")):
+        if _unscoped_has(r"\b(?:background\s+blur|blur\s+background|portrait\s+blur)\b"):
             intent.background_blur = True
         if re.search(r"\breverse\s+(?:video|clip|playback)\b|\bplay\s+in\s+reverse\b", low):
             intent.reverse_playback = True
-        if any(k in low for k in ("slow motion", "slow-mo", "slomo")):
+        if _unscoped_has(r"\b(?:slow\s+motion|slow-mo|slomo)\b"):
             intent.speed_multiplier = 0.5
             intent.preserve_duration = False
-        elif any(k in low for k in ("fast motion", "timelapse", "speed up")):
+        elif _unscoped_has(r"\b(?:fast\s+motion|timelapse|speed\s+up)\b"):
             intent.speed_multiplier = 1.5
             intent.preserve_duration = False
         if any(k in low for k in ("reference", "similar style", "same pacing")):
@@ -610,15 +703,15 @@ class CommandUnderstandingAgent:
             intent.audio_choice = "original"
         elif has_add_music_with_removal or re.search(r"\breplace\b(?! (?:the )?(?:background )?(?:song|music|track)).{0,65}\b(song|music|track|audio file|mp3)\b|(?:voice|audio|sound).{0,35}(?:instead|ki jagah|replace).{0,20}(?:song|music|gana|gaana)|(?:song|music) instead of .{0,15}(?:voice|audio)|(?:remove|mute).{0,25}(?:voice|audio).{0,30}(?:song|music)|(?:आवाज|आवाज़).{0,18}गाना", words):
             intent.audio_choice = "song"
-        elif re.search(r"\b(?:mute|silence|remove) (?:the |my |original |video )*(?:voice|audio|sound|video)\b|^mute$|(?:voice|awaz|awaaz|audio) (?:hata|mute|band)|आवा[जज़]+़? हट", words):
+        elif _unscoped_has(r"\b(?:mute|silence|remove) (?:the |my |original |video )*(?:voice|audio|sound|video)\b|^mute$|(?:voice|awaz|awaaz|audio) (?:hata|mute|band)|आवा[जज़]+़? हट"):
             intent.audio_choice = "mute"
         elif voice_preset_hit:
             intent.voice_style = voice_preset_hit
             intent.audio_choice = "higher" if voice_preset_hit in {"female_style", "cartoon", "narrator_funny"} else "deeper"
-        elif re.search(r"(?:higher|raise|higher pitched|high pitch|lighter).{0,20}voice|voice.{0,16}(?:higher|high pitch)|(?:awaaz|awaz) patli|आवाज़ पतली", words) or intent.pitch_semitones > 0:
+        elif _unscoped_has(r"(?:higher|raise|higher pitched|high pitch|lighter).{0,20}voice|voice.{0,16}(?:higher|high pitch)|(?:awaaz|awaz) patli|आवाज़ पतली") or (intent.pitch_semitones > 0 and _unscoped_has(r"pitch")):
             intent.audio_choice = "higher"
             intent.voice_style = "higher"
-        elif re.search(r"\b(?:change|lower|deepen|deep|deeper|modify|alter) (?:the |my |this |video.s |original |real |video |of |pitch )*voice\b|(?:voice|awaz|awaaz|aawaz) (?:ko |ka |thodi |thoda |sound |more |mujhe )*(?:badal|badl|change|deep|lower|bhari)|आवा[जज़]+़?.{0,12}बदल", words) or intent.pitch_semitones < 0:
+        elif _unscoped_has(r"\b(?:change|lower|deepen|deep|deeper|modify|alter) (?:the |my |this |video.s |original |real |video |of |pitch )*voice\b|(?:voice|awaz|awaaz|aawaz) (?:ko |ka |thodi |thoda |sound |more |mujhe )*(?:badal|badl|change|deep|lower|bhari)|आवा[जज़]+़?.{0,12}बदल") or (intent.pitch_semitones < 0 and _unscoped_has(r"pitch")):
             intent.audio_choice = "deeper"
             intent.voice_style = "deeper"
 
@@ -667,6 +760,7 @@ class CommandUnderstandingAgent:
             music_words,
         )
 
+        has_unscoped_music_word = _unscoped_has(r"\b(?:song|music|bgm|track|instrumental|gaana|gana)\b|गाना|म्यूजिक|संगीत") or bool(file_name or cloud or named)
         if mentions_music or file_name or re.search(r"youtube\.com|youtu\.be|spotify\.com", music_words):
             if re.search(r"\b(?:mute|remove|stop|delete|no|without|(?:do not|don't|dont|never) (?:add|play|use)) (?:the |a |any |background |added )*(?:song|music|bgm|track)\b|(?:music|song|gana) hata|गाना हट|(?:music|song|gana) mat lagao", music_words):
                 intent.music_action = "remove"
@@ -696,8 +790,15 @@ class CommandUnderstandingAgent:
                     intent.voice_modification_requested = True
                     intent.preserve_original_voice = False
                     intent.restore_original_voice = False
-                if intent.audio_choice == "song" or intent.track_name or intent.specific_song_name or cloud or intent.fresh_instrumental or re.search(
-                    r"\b(?:add|play|use|put|mix|include|insert|generate|compose|find|search|dhundo|lagao|laga do|daalo|dalo)\b|गाना लग|संगीत डाल", music_words
+                if intent.audio_choice == "song" or (
+                    has_unscoped_music_word
+                    and (
+                        intent.track_name
+                        or intent.specific_song_name
+                        or cloud
+                        or intent.fresh_instrumental
+                        or re.search(r"\b(?:add|play|use|put|mix|include|insert|generate|compose|find|search|dhundo|lagao|laga do|daalo|dalo)\b|गाना लग|संगीत डाल", music_words)
+                    )
                 ):
                     intent.music_action = "add"
                     intent.music_requested = True

@@ -71,6 +71,12 @@ class RemoveSilenceOperation(BaseModel):
     min_silence_duration: float = Field(default=0.7, ge=0.2, le=10.0)
 
 
+class TimeRangeSetting(BaseModel):
+    start_seconds: float = Field(ge=0.0)
+    end_seconds: float = Field(gt=0.0)
+    level: Literal["off", "auto", "low", "medium", "high", "maximum"] = "auto"
+
+
 class TransformOperation(BaseModel):
     type: Literal["transform"] = "transform"
     crop_aspect: str | None = None
@@ -79,6 +85,9 @@ class TransformOperation(BaseModel):
     flip_vertical: bool = False
     smart_reframe_face_track: bool = False
     stabilize: bool = False
+    stabilization_mode: Literal["off", "auto", "low", "medium", "high", "maximum"] = "auto"
+    stabilization_strength: Literal["none", "low", "medium", "high", "maximum"] = "none"
+    stabilize_ranges: list[TimeRangeSetting] = Field(default_factory=list)
     remove_black_borders: bool = False
     crop_box_normalized: tuple[float, float, float, float] | None = None  # x, y, w, h in [0..1]
 
@@ -143,6 +152,7 @@ class TransitionOperation(BaseModel):
     ] = "cross_dissolve"
     duration_seconds: float = Field(default=0.5, ge=0.05, le=2.5)
     between_clip_index: int = Field(default=0, ge=0)
+    at_seconds: float | None = Field(default=None, ge=0.0)
 
 
 class ColorGradeOperation(BaseModel):
@@ -186,14 +196,45 @@ class ColorGradeOperation(BaseModel):
 
 class VideoEnhancementOperation(BaseModel):
     type: Literal["video_enhance"] = "video_enhance"
+    quality_mode: Literal["off", "auto", "high", "maximum"] = "auto"
     denoise: bool = False
+    deblock: bool = False
     sharpen: float = Field(default=0.0, ge=0.0, le=2.0)
+    face_clarity: float = Field(default=0.0, ge=0.0, le=1.0)
     low_light_boost: bool = False
     overexposed_recovery: bool = False
     deblur: bool = False
+    flicker_reduction: bool = False
+    white_balance_rs: float = Field(default=0.0, ge=-0.25, le=0.25)
+    white_balance_gs: float = Field(default=0.0, ge=-0.25, le=0.25)
+    white_balance_bs: float = Field(default=0.0, ge=-0.25, le=0.25)
+    brightness: float = Field(default=0.0, ge=-0.4, le=0.4)
+    contrast: float = Field(default=1.0, ge=0.6, le=1.8)
+    saturation: float = Field(default=1.0, ge=0.2, le=2.0)
     background_blur: bool = False
     chroma_key_color: str | None = None
     frame_interpolate_fps: float | None = Field(default=None, ge=24.0, le=60.0)
+
+
+class TimedVideoAdjustmentOperation(BaseModel):
+    type: Literal["timed_video_adjustment"] = "timed_video_adjustment"
+    start_seconds: float = Field(ge=0.0)
+    end_seconds: float = Field(gt=0.0)
+    brightness: float = Field(default=0.0, ge=-0.4, le=0.4)
+    contrast: float = Field(default=1.0, ge=0.5, le=2.0)
+    saturation: float = Field(default=1.0, ge=0.0, le=2.5)
+    low_light_boost: bool = False
+    sharpen: float = Field(default=0.0, ge=0.0, le=2.0)
+    background_replace_color: str | None = None
+
+
+class TimedAudioAdjustmentOperation(BaseModel):
+    type: Literal["timed_audio_adjustment"] = "timed_audio_adjustment"
+    start_seconds: float = Field(ge=0.0)
+    end_seconds: float = Field(gt=0.0)
+    action: Literal["mute", "duck_music", "boost_music", "pitch_shift"] = "mute"
+    pitch_semitones: float = Field(default=0.0, ge=-12.0, le=12.0)
+    volume_factor: float = Field(default=1.0, ge=0.0, le=2.5)
 
 
 class GenerateSubtitlesOperation(BaseModel):
@@ -239,6 +280,8 @@ class LogoOverlayOperation(BaseModel):
     position: Literal["top_left", "top_right", "bottom_left", "bottom_right"] = "top_right"
     opacity: float = Field(default=0.8, ge=0.1, le=1.0)
     scale_width_ratio: float = Field(default=0.14, ge=0.05, le=0.4)
+    start_seconds: float = Field(default=0.0, ge=0.0)
+    end_seconds: float | None = None
 
 
 class BackgroundMusicOperation(BaseModel):
@@ -265,6 +308,8 @@ class BackgroundMusicOperation(BaseModel):
     duck_under_speech: bool = True
     fade_in_seconds: float = Field(default=1.0, ge=0.0, le=5.0)
     fade_out_seconds: float = Field(default=1.5, ge=0.0, le=5.0)
+    start_seconds: float = Field(default=0.0, ge=0.0)
+    end_seconds: float | None = None
 
 
 class SoundEffectOperation(BaseModel):
@@ -408,6 +453,8 @@ PlanOperation = Annotated[
         TransitionOperation,
         ColorGradeOperation,
         VideoEnhancementOperation,
+        TimedVideoAdjustmentOperation,
+        TimedAudioAdjustmentOperation,
         GenerateSubtitlesOperation,
         TextOverlayOperation,
         LogoOverlayOperation,

@@ -70,7 +70,9 @@ data class PendingUploadJobEntity(
     val retryCount: Int = 0,
     val errorMessage: String? = null,
     val canRetryEditOnly: Boolean = false,
-    val updatedAtEpochMs: Long = 0L
+    val updatedAtEpochMs: Long = 0L,
+    val stabilizationMode: String = "auto",
+    val qualityEnhancementMode: String = "auto"
 )
 
 @Dao
@@ -113,6 +115,15 @@ interface ProjectCacheDao {
 
     @Query("DELETE FROM active_jobs")
     suspend fun clearJobs()
+
+    @Query("DELETE FROM upload_checkpoints")
+    suspend fun clearUploadCheckpoints()
+
+    @Query("DELETE FROM pending_upload_jobs WHERE projectId = :id")
+    suspend fun deletePendingUploadsForProject(id: String)
+
+    @Query("DELETE FROM pending_upload_jobs")
+    suspend fun clearPendingUploads()
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertPendingUploadJob(job: PendingUploadJobEntity)
@@ -157,7 +168,7 @@ interface ProjectCacheDao {
         UploadCheckpointEntity::class,
         PendingUploadJobEntity::class
     ],
-    version = 3,
+    version = 4,
     exportSchema = false
 )
 abstract class AvStudioDatabase : RoomDatabase() {
@@ -207,6 +218,13 @@ abstract class AvStudioDatabase : RoomDatabase() {
                 db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `errorMessage` TEXT")
                 db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `canRetryEditOnly` INTEGER NOT NULL DEFAULT 0")
                 db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `updatedAtEpochMs` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_3_4 = object : androidx.room.migration.Migration(3, 4) {
+            override fun migrate(db: androidx.sqlite.db.SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `stabilizationMode` TEXT NOT NULL DEFAULT 'auto'")
+                db.execSQL("ALTER TABLE `pending_upload_jobs` ADD COLUMN `qualityEnhancementMode` TEXT NOT NULL DEFAULT 'auto'")
             }
         }
     }

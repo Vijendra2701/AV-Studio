@@ -27,8 +27,11 @@ import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import com.avstudio.app.AppUiState
 import com.avstudio.app.MediaLicencesCard
+import com.avstudio.app.formatTimestampSec
 import com.avstudio.core.ui.VioletAccent
 import com.avstudio.core.ui.VioletPrimary
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 
 @androidx.annotation.OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
@@ -42,7 +45,11 @@ fun PreviewScreen(
     onDeleteVersion: (String) -> Unit,
     onRefreshYouTubeAssistant: () -> Unit,
     onDownloadThumbnail: (String, String) -> Unit,
-    onExport: () -> Unit
+    onExport: () -> Unit,
+    onUseCurrentTimestamp: (Double) -> Unit = {},
+    onSetStartTime: (Double) -> Unit = {},
+    onSetEndTime: (Double) -> Unit = {},
+    onClearSelectedTime: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val clipboard = LocalClipboardManager.current
@@ -54,6 +61,8 @@ fun PreviewScreen(
     var showBeforeOriginal by remember { mutableStateOf(false) }
     var isMuted by remember { mutableStateOf(false) }
     var fullscreen by remember { mutableStateOf(false) }
+    var livePosSec by remember { mutableStateOf(0.0) }
+    var previewingRange by remember { mutableStateOf(false) }
 
     val playbackUrl = if (showBeforeOriginal) originalSource?.signedUrl else activeVersion?.previewUrl
 
@@ -67,6 +76,19 @@ fun PreviewScreen(
         if (!playbackUrl.isNullOrBlank()) {
             exoPlayer.setMediaItem(MediaItem.fromUri(playbackUrl))
             exoPlayer.prepare()
+        }
+    }
+
+    LaunchedEffect(exoPlayer, playbackUrl, previewingRange, state.selectedStartSeconds, state.selectedEndSeconds) {
+        while (isActive) {
+            val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            livePosSec = posMs / 1000.0
+            val s = state.selectedStartSeconds
+            val e = state.selectedEndSeconds
+            if (previewingRange && s != null && e != null && e > s + 0.1 && livePosSec >= e) {
+                exoPlayer.seekTo((s * 1000.0).toLong())
+            }
+            delay(100)
         }
     }
 
@@ -137,6 +159,86 @@ fun PreviewScreen(
                 } else {
                     Box(contentAlignment = Alignment.Center) {
                         Text("No rendered preview available yet.")
+                    }
+                }
+            }
+
+            ElevatedCard(modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(14.dp)) {
+                Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text("Playback Position: ${formatTimestampSec(livePosSec)}", style = MaterialTheme.typography.titleSmall)
+                        val selSummary = when {
+                            state.selectedStartSeconds != null && state.selectedEndSeconds != null ->
+                                "Range ${formatTimestampSec(state.selectedStartSeconds)}–${formatTimestampSec(state.selectedEndSeconds)}"
+                            state.selectedStartSeconds != null ->
+                                "Start ${formatTimestampSec(state.selectedStartSeconds)}"
+                            state.currentPlaybackSeconds != null ->
+                                "Captured @ ${formatTimestampSec(state.currentPlaybackSeconds)}"
+                            else -> "Tap to target timestamp"
+                        }
+                        Text(selSummary, style = MaterialTheme.typography.labelMedium, color = VioletAccent)
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        FilledTonalButton(onClick = {
+                            exoPlayer.pause()
+                            val cur = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0
+                            onUseCurrentTimestamp(cur)
+                        }) {
+                            Icon(Icons.Default.MyLocation, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("Use Current Timestamp")
+                        }
+                        OutlinedButton(onClick = {
+                            val cur = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0
+                            onSetStartTime(cur)
+                        }) { Text("Set Start Time") }
+                        OutlinedButton(onClick = {
+                            val cur = exoPlayer.currentPosition.coerceAtLeast(0L) / 1000.0
+                            onSetEndTime(cur)
+                        }) { Text("Set End Time") }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val hasRange = state.selectedStartSeconds != null && state.selectedEndSeconds != null &&
+                            state.selectedEndSeconds > state.selectedStartSeconds
+                        OutlinedButton(
+                            enabled = hasRange && !playbackUrl.isNullOrBlank(),
+                            onClick = {
+                                if (!previewingRange && state.selectedStartSeconds != null) {
+                                    exoPlayer.seekTo((state.selectedStartSeconds * 1000.0).toLong())
+                                    exoPlayer.play()
+                                    previewingRange = true
+                                } else {
+                                    previewingRange = false
+                                }
+                            }
+                        ) {
+                            Icon(if (previewingRange) Icons.Default.Stop else Icons.Default.PlayArrow, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text(if (previewingRange) "Stop Section" else "Preview Selected Section")
+                        }
+                        OutlinedButton(
+                            enabled = state.currentPlaybackSeconds != null || state.selectedStartSeconds != null || state.selectedEndSeconds != null,
+                            onClick = {
+                                previewingRange = false
+                                onClearSelectedTime()
+                            }
+                        ) { Text("Clear Selected Time") }
+                        if (state.currentPlaybackSeconds != null || state.selectedStartSeconds != null) {
+                            Button(onClick = {
+                                exoPlayer.pause()
+                                onRequestChanges()
+                            }) { Text("Apply Here in Chat") }
+                        }
                     }
                 }
             }

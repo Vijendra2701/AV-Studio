@@ -49,6 +49,25 @@ class PasswordResetConfirmRequest(BaseModel):
     new_password: str = Field(min_length=8, max_length=128)
 
 
+class UpdateProfileRequest(BaseModel):
+    display_name: str = Field(min_length=2, max_length=120)
+    preferred_language: str = Field(default="auto", max_length=16)
+
+
+class ChangePasswordRequest(BaseModel):
+    current_password: str = Field(min_length=1, max_length=128)
+    new_password: str = Field(min_length=8, max_length=128)
+
+
+class DeletePersonalDataRequest(BaseModel):
+    dry_run: bool = False
+
+
+class DeleteAccountRequest(BaseModel):
+    password: str = Field(default="", max_length=128)
+    dry_run: bool = False
+
+
 class TokenResponse(BaseModel):
     access_token: str
     refresh_token: str

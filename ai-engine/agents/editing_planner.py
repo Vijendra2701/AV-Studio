@@ -12,6 +12,7 @@ from av_ai.agents.creative_director import CreativeDirection, resolve_dimensions
 from av_ai.agents.meme_agent import plan_meme_operations
 from av_ai.agents.retention_agent import plan_retention_edits
 from av_ai.agents.sound_effect_agent import plan_sound_effect_operations
+from av_ai.agents.timeline_parser import TimedSpeedRange, parse_timed_and_context_edits, remap_time_through_clips
 from av_ai.agents.youtube_director import build_youtube_structure, requested
 from av_audio.analysis.audio_analyzer import compute_clean_speech_spans, detect_filler_and_repeat_spans
 from av_audio.voice_preservation.guard import enforce_voice_preservation
@@ -22,6 +23,7 @@ from av_backend.schemas.editing_plan import (
     ColorGradeOperation,
     EditingPlanSchema,
     ExportSpec,
+    FreezeFrameOperation,
     GenerateSubtitlesOperation,
     KeyframeAnimationOperation,
     LogoOverlayOperation,
@@ -30,6 +32,9 @@ from av_backend.schemas.editing_plan import (
     PrivacyBlurOperation,
     SoundEffectOperation,
     TextOverlayOperation,
+    TimeRangeSetting,
+    TimedAudioAdjustmentOperation,
+    TimedVideoAdjustmentOperation,
     TransformOperation,
     TransitionOperation,
     TrimOperation,
@@ -37,6 +42,195 @@ from av_backend.schemas.editing_plan import (
     VoicePreservationPolicy,
 )
 from av_backend.security.validation import sanitize_filename
+
+
+def _apply_cuts_and_speed_ranges(
+    base_clips: list[TrimOperation],
+    cut_ranges: list[tuple[float, float]],
+    speed_ranges: list[TimedSpeedRange],
+) -> tuple[list[TrimOperation], set[int]]:
+    """
+    Split base TrimOperations to remove explicit cut_ranges and apply ranged speed_multipliers.
+    Returns (updated_clips, seamless_boundary_indices) where idx in seamless_boundary_indices means
+    clip idx and clip idx+1 share a continuous speed-change boundary (no xfade dip between them).
+    """
+    if not base_clips or (not cut_ranges and not speed_ranges):
+        return base_clips, set()
+
+    norm_cuts = sorted((max(0.0, float(s)), max(0.0, float(e))) for s, e in cut_ranges if e > s + 0.05)
+
+    # Phase 1: remove cut_ranges from each clip (only cut primary/matching timeline range once)
+    remaining: list[tuple[TrimOperation, bool]] = []  # (clip, continuous_with_prev)
+    cursor_offset = 0.0
+    for c in base_clips:
+        seg_len = c.end_seconds - c.start_seconds
+        pieces: list[tuple[float, float]] = [(c.start_seconds, c.end_seconds)]
+        for ks, ke in norm_cuts:
+            # Map timeline cut coordinates into clip local range if single-source or offset
+            ls = ks - cursor_offset + c.start_seconds if cursor_offset > 0 else ks
+            le = ke - cursor_offset + c.start_seconds if cursor_offset > 0 else ke
+            next_pieces: list[tuple[float, float]] = []
+            for ps, pe in pieces:
+                if le <= ps + 0.02 or ls >= pe - 0.02:
+                    next_pieces.append((ps, pe))
+                else:
+                    if ls > ps + 0.12:
+                        next_pieces.append((ps, round(ls, 3)))
+                    if le < pe - 0.12:
+                        next_pieces.append((round(le, 3), pe))
+            pieces = next_pieces
+        for ps, pe in pieces:
+            if pe - ps >= 0.15:
+                remaining.append(
+                    (
+                        TrimOperation(
+                            source_id=c.source_id,
+                            start_seconds=round(ps, 3),
+                            end_seconds=round(pe, 3),
+                            speed=c.speed,
+                            reverse=c.reverse,
+                        ),
+                        False,
+                    )
+                )
+        cursor_offset += seg_len
+
+    if not remaining:
+        return base_clips, set()
+
+    if not speed_ranges:
+        return [item[0] for item in remaining], set()
+
+    # Phase 2: split remaining clips at speed_range boundaries seamlessly
+    final_items: list[tuple[TrimOperation, bool]] = []
+    for clip, cont_prev in remaining:
+        cuts = {clip.start_seconds, clip.end_seconds}
+        for sr in speed_ranges:
+            if clip.start_seconds < sr.start_seconds < clip.end_seconds - 0.08:
+                cuts.add(round(sr.start_seconds, 3))
+            if clip.start_seconds + 0.08 < sr.end_seconds < clip.end_seconds:
+                cuts.add(round(sr.end_seconds, 3))
+        pts = sorted(cuts)
+        for sub_i in range(len(pts) - 1):
+            ps, pe = pts[sub_i], pts[sub_i + 1]
+            if pe - ps < 0.08:
+                continue
+            mid = (ps + pe) * 0.5
+            spd = clip.speed
+            for sr in speed_ranges:
+                if sr.start_seconds - 0.02 <= mid <= sr.end_seconds + 0.02:
+                    spd = sr.speed
+                    break
+            final_items.append(
+                (
+                    TrimOperation(
+                        source_id=clip.source_id,
+                        start_seconds=round(ps, 3),
+                        end_seconds=round(pe, 3),
+                        speed=spd,
+                        reverse=clip.reverse,
+                    ),
+                    True if sub_i > 0 else cont_prev,
+                )
+            )
+
+    out_clips = [it[0] for it in final_items]
+    seamless_boundaries = {idx - 1 for idx, (_, cont) in enumerate(final_items) if idx > 0 and cont}
+    return out_clips, seamless_boundaries
+
+
+def _remap_timed_directives(
+    timed_dir: Any,
+    clips: list[TrimOperation],
+    total_dur: float,
+) -> tuple[list[FreezeFrameOperation], list[Any]]:
+    """
+    Remap parsed timed directives from original timeline onto output timeline
+    accounting for cuts, speed segments, and sequentially placed freeze frames.
+    Returns (remapped_freezes, all_remapped_operations).
+    """
+    remapped_freezes: list[FreezeFrameOperation] = []
+    for fop in sorted(timed_dir.freeze_ops, key=lambda x: x.at_seconds):
+        mapped_t = remap_time_through_clips(fop.at_seconds, clips, remapped_freezes)
+        if mapped_t is not None and 0.0 <= mapped_t <= total_dur + sum(x.duration_seconds for x in remapped_freezes):
+            remapped_freezes.append(FreezeFrameOperation(at_seconds=mapped_t, duration_seconds=fop.duration_seconds))
+
+    out_total = total_dur + sum(f.duration_seconds for f in remapped_freezes)
+    ops: list[Any] = list(remapped_freezes)
+
+    def _remap_span(st: float, en: float) -> tuple[float, float] | None:
+        rs = remap_time_through_clips(st, clips, remapped_freezes)
+        re_ = remap_time_through_clips(en, clips, remapped_freezes)
+        if rs is None and re_ is None:
+            return None
+        if rs is None:
+            rs = 0.0
+        if re_ is None or re_ <= rs + 0.05:
+            re_ = min(out_total, rs + max(0.3, en - st))
+        rs = round(max(0.0, min(out_total - 0.1, rs)), 3)
+        re_ = round(min(out_total, max(rs + 0.2, re_)), 3)
+        return rs, re_
+
+    for va in timed_dir.video_adjustments:
+        span = _remap_span(va.start_seconds, va.end_seconds)
+        if span:
+            ops.append(va.model_copy(update={"start_seconds": span[0], "end_seconds": span[1]}))
+
+    for aa in timed_dir.audio_adjustments:
+        span = _remap_span(aa.start_seconds, aa.end_seconds)
+        if span:
+            ops.append(aa.model_copy(update={"start_seconds": span[0], "end_seconds": span[1]}))
+
+    for mc in timed_dir.music_cues:
+        en_raw = mc.end_seconds if mc.end_seconds is not None else total_dur
+        span = _remap_span(mc.start_seconds, en_raw)
+        if span:
+            ops.append(mc.model_copy(update={"start_seconds": span[0], "end_seconds": span[1]}))
+
+    for cam in timed_dir.camera_ops:
+        span = _remap_span(cam.at_seconds, cam.at_seconds + cam.duration_seconds)
+        if span:
+            ops.append(cam.model_copy(update={"at_seconds": span[0], "duration_seconds": round(min(15.0, max(0.3, span[1] - span[0])), 2)}))
+
+    for txt in timed_dir.text_ops:
+        span = _remap_span(txt.start_seconds, txt.end_seconds)
+        if span:
+            ops.append(txt.model_copy(update={"start_seconds": span[0], "end_seconds": span[1]}))
+
+    for mg in timed_dir.motion_graphics:
+        span = _remap_span(mg.start_seconds, mg.end_seconds)
+        if span:
+            ops.append(mg.model_copy(update={"start_seconds": span[0], "end_seconds": span[1]}))
+
+    for meme in timed_dir.meme_ops:
+        span = _remap_span(meme.at_seconds, meme.at_seconds + meme.duration_seconds)
+        if span:
+            ops.append(meme.model_copy(update={"at_seconds": span[0], "duration_seconds": round(min(5.0, max(0.3, span[1] - span[0])), 2)}))
+
+    for br in timed_dir.broll_ops:
+        span = _remap_span(br.start_seconds, br.end_seconds)
+        if span:
+            ops.append(br.model_copy(update={"start_seconds": span[0], "end_seconds": span[1]}))
+
+    for pb in timed_dir.privacy_blurs:
+        en_raw = pb.end_seconds if pb.end_seconds is not None else total_dur
+        span = _remap_span(pb.start_seconds, en_raw)
+        if span:
+            ops.append(pb.model_copy(update={"start_seconds": span[0], "end_seconds": span[1]}))
+
+    for tr in timed_dir.transitions:
+        anchor = tr.at_seconds if tr.at_seconds is not None else 0.0
+        mt = remap_time_through_clips(anchor, clips, remapped_freezes)
+        if mt is not None:
+            ops.append(tr.model_copy(update={"at_seconds": min(max(0.1, mt), max(0.2, out_total - 0.1))}))
+
+    for lg in timed_dir.logo_ops:
+        en_raw = lg.end_seconds if lg.end_seconds is not None else total_dur
+        span = _remap_span(lg.start_seconds, en_raw)
+        if span:
+            ops.append(lg.model_copy(update={"start_seconds": span[0], "end_seconds": span[1]}))
+
+    return remapped_freezes, ops
 
 
 def _select_highlight_clips(
@@ -247,16 +441,17 @@ def build_editing_plan(
 
     # Add autonomous SFX / B-roll / Meme operations requested in the command
     total_dur = sum((t.end_seconds - t.start_seconds) / t.speed for t in plan.operations if isinstance(t, TrimOperation)) or 5.0
+    total_dur += sum(f.duration_seconds for f in plan.operations if isinstance(f, FreezeFrameOperation))
     analyses = [m.get("analysis_json") or {} for m in media_items]
     text = intent.raw_instruction.lower()
     if prior_plan and intent.is_revision:
         sub = requested(text, "subscribe|subscription|सब्सक्राइब")
         bell = requested(text, r"bell(?! (?:sound|sfx|audio))|ghanti|घंटी")
-        if sub is not None or bell is not None:
-            old = [o for o in plan.operations if getattr(o, "graphic_kind", "") in {"subscribe_cta","bell_cta"}]
+        if (sub is False or bell is False) and not re.search(r"\b(?:at|from|between)\s+\d", text):
+            old = [o for o in plan.operations if getattr(o, "graphic_kind", "") in {"subscribe_cta", "bell_cta"}]
             keep = {item for o in old for item in o.items}
             plan.operations = [o for o in plan.operations if o not in old]
-            for key, value in (("subscribe",sub),("bell",bell)):
+            for key, value in (("subscribe", sub), ("bell", bell)):
                 if value is False:
                     keep.discard(key)
                 if value is True:
@@ -265,7 +460,7 @@ def build_editing_plan(
                 import copy
                 updated = copy.copy(intent)
                 updated.raw_instruction = " ".join(sorted(keep))
-                timing = re.search(r"(?:at|after)\s+\d+(?:\.\d+)?\s*s", text)
+                timing = re.search(r"(?:at|after)\s+(\d+(?:\.\d+)?)\s*s", text)
                 if timing:
                     updated.raw_instruction += " " + timing[0]
                 elif old:
@@ -273,9 +468,14 @@ def build_editing_plan(
                 if "top right" in text:
                     updated.raw_instruction += " top right"
                 plan.operations.extend(build_youtube_structure(intent=updated, media_analyses=analyses, total_duration=total_dur).graphics)
+
+    has_timed_memes = any(isinstance(op, MemeEffectOperation) for op in plan.operations)
+    has_timed_broll = any(isinstance(op, BrollOverlayOperation) for op in plan.operations)
+    has_pitch_range = any(isinstance(op, TimedAudioAdjustmentOperation) and op.action == "pitch_shift" for op in plan.operations)
+
     sfx_ops = plan_sound_effect_operations(intent, total_dur)
-    meme_ops, meme_sfx = plan_meme_operations(intent, analyses, total_dur)
-    broll_ops = extract_broll_cues(intent, analyses, total_dur) if intent.broll_requested or intent.broll_keywords else []
+    meme_ops, meme_sfx = ([], []) if has_timed_memes else plan_meme_operations(intent, analyses, total_dur)
+    broll_ops = ([] if has_timed_broll else (extract_broll_cues(intent, analyses, total_dur) if intent.broll_requested or intent.broll_keywords else []))
 
     if sfx_ops or meme_sfx:
         plan.operations = [op for op in plan.operations if not isinstance(op, SoundEffectOperation)]
@@ -293,6 +493,10 @@ def build_editing_plan(
         plan.operations.extend(broll_ops)
         if "broll" not in plan.requested_operations_tags:
             plan.requested_operations_tags.append("broll")
+
+    if has_pitch_range:
+        plan.voice_policy.voice_modification_requested = True
+        plan.voice_policy.restore_original_voice = False
 
     if not choice:
         return enforce_voice_preservation(plan), summary
@@ -462,6 +666,51 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
                 if isinstance(op, TrimOperation):
                     op.start_seconds = round(min(op.end_seconds - 0.5, op.start_seconds + intent.remove_first_seconds), 3)
                     break
+
+        # Apply incremental timestamped follow-up commands while preserving previous edits (Section 9)
+        analyses_rev = [m.get("analysis_json") or {} for m in media_items]
+        prior_clips = [op for op in plan.operations if isinstance(op, TrimOperation)]
+        prior_dur = (
+            sum((c.end_seconds - c.start_seconds) / c.speed for c in prior_clips)
+            + sum(op.duration_seconds for op in plan.operations if isinstance(op, FreezeFrameOperation))
+        ) or 5.0
+        timed_rev = parse_timed_and_context_edits(
+            instruction=intent.raw_instruction,
+            media_analyses=analyses_rev,
+            total_duration=prior_dur,
+            brand_profile=brand_profile,
+            stabilization_mode=direction.stabilization_mode,
+            current_playback_seconds=getattr(intent, "current_playback_seconds", None),
+            selected_start_seconds=getattr(intent, "selected_start_seconds", None),
+            selected_end_seconds=getattr(intent, "selected_end_seconds", None),
+        )
+        if timed_rev.has_explicit_timed_ops:
+            if timed_rev.cut_ranges or timed_rev.speed_ranges:
+                new_clips, _ = _apply_cuts_and_speed_ranges(prior_clips, timed_rev.cut_ranges, timed_rev.speed_ranges)
+                non_trims = [op for op in plan.operations if not isinstance(op, TrimOperation)]
+                plan.operations = [*new_clips, *non_trims]
+                prior_clips = new_clips
+                prior_dur = sum((c.end_seconds - c.start_seconds) / c.speed for c in prior_clips) or prior_dur
+            if timed_rev.stabilize_ranges:
+                t_op = next((op for op in plan.operations if isinstance(op, TransformOperation)), None)
+                if t_op is None:
+                    t_op = TransformOperation(stabilize=False, stabilization_mode=direction.stabilization_mode, stabilize_ranges=timed_rev.stabilize_ranges)
+                    plan.operations.append(t_op)
+                else:
+                    t_op.stabilize_ranges.extend(timed_rev.stabilize_ranges)
+            _, remapped_ops = _remap_timed_directives(timed_rev, prior_clips, prior_dur)
+            for rop in remapped_ops:
+                if isinstance(rop, TimedAudioAdjustmentOperation) and rop.action == "pitch_shift":
+                    plan.voice_policy.voice_modification_requested = True
+                    plan.voice_policy.restore_original_voice = False
+                plan.operations.append(rop)
+            if timed_rev.cut_ranges or timed_rev.speed_ranges or timed_rev.freeze_ops:
+                plan.preserve_duration = False
+                plan.expected_duration_seconds = round(
+                    sum((c.end_seconds - c.start_seconds) / c.speed for c in prior_clips)
+                    + sum(op.duration_seconds for op in plan.operations if isinstance(op, FreezeFrameOperation)),
+                    3,
+                )
         return enforce_voice_preservation(plan), "Updated existing editing plan based on conversational instructions."
 
     # Fresh Autonomous Editing Plan Construction
@@ -474,24 +723,73 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         resolution.upscale_method = "lanczos"
 
     clips = _select_highlight_clips(media_items, intent, direction)
-    operations: list[Any] = list(clips)
-    total_est = sum((c.end_seconds - c.start_seconds) / c.speed for c in clips) or 5.0
+    base_dur = sum((c.end_seconds - c.start_seconds) / c.speed for c in clips) or 5.0
     analyses = [m.get("analysis_json") or {} for m in media_items]
 
-    if direction.smart_reframe or direction.stabilize or intent.rotate_degrees or intent.flip_horizontal or intent.flip_vertical or intent.remove_black_borders:
+    # Parse precise multi-timestamp, playback cursor & context triggers BEFORE emitting global operations
+    timed_dir = parse_timed_and_context_edits(
+        instruction=intent.raw_instruction,
+        media_analyses=analyses,
+        total_duration=base_dur,
+        brand_profile=brand_profile,
+        stabilization_mode=direction.stabilization_mode,
+        current_playback_seconds=getattr(intent, "current_playback_seconds", None),
+        selected_start_seconds=getattr(intent, "selected_start_seconds", None),
+        selected_end_seconds=getattr(intent, "selected_end_seconds", None),
+    )
+
+    seamless_boundaries: set[int] = set()
+    if timed_dir.cut_ranges or timed_dir.speed_ranges:
+        clips, seamless_boundaries = _apply_cuts_and_speed_ranges(clips, timed_dir.cut_ranges, timed_dir.speed_ranges)
+        intent.preserve_duration = False
+
+    clips_dur = sum((c.end_seconds - c.start_seconds) / c.speed for c in clips) or 5.0
+    remapped_freezes, remapped_timed_ops = _remap_timed_directives(timed_dir, clips, clips_dur)
+    total_est = clips_dur + sum(f.duration_seconds for f in remapped_freezes)
+    if remapped_freezes:
+        intent.preserve_duration = False
+
+    operations: list[Any] = list(clips)
+    # Transform: prioritize stabilization before effects, and keep range-only stabilization strictly inside stabilize_ranges
+    stab_ranges_remapped = [
+        TimeRangeSetting(
+            start_seconds=remap_time_through_clips(r.start_seconds, clips, remapped_freezes) or r.start_seconds,
+            end_seconds=min(total_est, remap_time_through_clips(r.end_seconds, clips, remapped_freezes) or r.end_seconds),
+            level=r.level,
+        )
+        for r in timed_dir.stabilize_ranges
+    ]
+    stab_only_ranges = bool(stab_ranges_remapped and re.search(r"\bonly\b", intent.raw_instruction, re.IGNORECASE))
+    effective_global_stab = False if stab_only_ranges else direction.stabilize
+    effective_stab_strength = "none" if stab_only_ranges else direction.stabilization_strength
+
+    if (
+        direction.smart_reframe
+        or effective_global_stab
+        or stab_ranges_remapped
+        or intent.rotate_degrees
+        or intent.flip_horizontal
+        or intent.flip_vertical
+        or intent.remove_black_borders
+    ):
         operations.append(
             TransformOperation(
                 rotate_degrees=intent.rotate_degrees if intent.rotate_degrees in {0, 90, 180, 270} else 0,
                 flip_horizontal=intent.flip_horizontal,
                 flip_vertical=intent.flip_vertical,
                 smart_reframe_face_track=direction.smart_reframe,
-                stabilize=direction.stabilize,
+                stabilize=effective_global_stab,
+                stabilization_mode=direction.stabilization_mode,
+                stabilization_strength=effective_stab_strength,
+                stabilize_ranges=stab_ranges_remapped,
                 remove_black_borders=intent.remove_black_borders,
             )
         )
 
     if len(clips) > 1:
         for idx in range(len(clips) - 1):
+            if idx in seamless_boundaries:
+                continue
             operations.append(
                 TransitionOperation(
                     style=direction.transition_style,
@@ -500,12 +798,39 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
                 )
             )
 
-    if direction.denoise_video or direction.low_light_boost or intent.background_blur or intent.frame_interpolate_fps:
+    has_quality_enh = (
+        direction.quality_enhancement_mode != "off"
+        and (
+            direction.denoise_video
+            or direction.deblock
+            or direction.deblur
+            or direction.low_light_boost
+            or direction.overexposed_recovery
+            or direction.flicker_reduction
+            or abs(direction.white_balance_rs) > 0.005
+            or abs(direction.white_balance_gs) > 0.005
+            or abs(direction.white_balance_bs) > 0.005
+            or direction.sharpen_amount > 0.01
+            or direction.face_clarity > 0.01
+            or intent.background_blur
+            or intent.frame_interpolate_fps
+        )
+    )
+    if has_quality_enh or intent.background_blur or intent.frame_interpolate_fps:
         operations.append(
             VideoEnhancementOperation(
+                quality_mode=direction.quality_enhancement_mode,
                 denoise=direction.denoise_video,
-                sharpen=0.35 if direction.denoise_video else 0.0,
+                deblock=direction.deblock,
+                sharpen=direction.sharpen_amount,
+                face_clarity=direction.face_clarity,
                 low_light_boost=direction.low_light_boost,
+                overexposed_recovery=direction.overexposed_recovery,
+                deblur=direction.deblur,
+                flicker_reduction=direction.flicker_reduction,
+                white_balance_rs=direction.white_balance_rs,
+                white_balance_gs=direction.white_balance_gs,
+                white_balance_bs=direction.white_balance_bs,
                 background_blur=intent.background_blur,
                 frame_interpolate_fps=intent.frame_interpolate_fps,
             )
@@ -532,7 +857,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
             )
         )
 
-    # YouTube Structure + Engagement + Chapters
+    # YouTube Structure + Engagement + Chapters (deduplicated against explicit/context timed directives)
     style_prof = direction.style_profile
     is_yt = bool(intent.youtube_mode or (style_prof and style_prof.enable_youtube_structure))
     yt_struct = build_youtube_structure(
@@ -542,7 +867,22 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         brand_profile=brand_profile,
         youtube_mode=is_yt,
     )
-    operations.extend(yt_struct.graphics)
+    has_timed_sub_or_bell = any(
+        isinstance(op, MotionGraphicOperation) and op.graphic_kind in {"subscribe_cta", "bell_cta"}
+        for op in remapped_timed_ops
+    ) or any("subscribe trigger:" in n.lower() for n in timed_dir.notes)
+    has_timed_end_screen = any(
+        isinstance(op, MotionGraphicOperation) and op.graphic_kind == "end_screen"
+        for op in remapped_timed_ops
+    )
+    for g in yt_struct.graphics:
+        if has_timed_sub_or_bell and g.graphic_kind in {"subscribe_cta", "bell_cta"}:
+            continue
+        if has_timed_end_screen and g.graphic_kind == "end_screen":
+            continue
+        operations.append(g)
+
+    operations.extend(remapped_timed_ops)
 
     # AI Audience Retention Editing
     if style_prof and intent.retention_requested:
@@ -628,7 +968,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         voice_style=intent.voice_style if intent.voice_style in {"none", "deeper", "higher", "female_style", "male_style", "cartoon", "robotic", "narrator_pro", "narrator_documentary", "narrator_funny"} else "none",
     )
 
-    tr_count = sum(1 for op in operations if isinstance(op, TransitionOperation))
+    tr_count = sum(1 for op in operations if isinstance(op, TransitionOperation) and op.at_seconds is None)
     tr_overlap = tr_count * (direction.transition_duration if tr_count else 0.0)
     expected_dur = round(max(0.5, total_est - min(total_est * 0.35, tr_overlap)), 3)
 

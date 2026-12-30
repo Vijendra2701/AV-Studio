@@ -3,7 +3,13 @@
 from __future__ import annotations
 
 from av_audio.voice_preservation.guard import enforce_voice_preservation
-from av_backend.schemas.editing_plan import EditingPlanSchema, TrimOperation
+from av_backend.schemas.editing_plan import (
+    EditingPlanSchema,
+    TimedAudioAdjustmentOperation,
+    TimedVideoAdjustmentOperation,
+    TransformOperation,
+    TrimOperation,
+)
 
 
 def validate_editing_plan(
@@ -12,7 +18,7 @@ def validate_editing_plan(
 ) -> tuple[bool, list[str], EditingPlanSchema]:
     """
     Validate EditingPlanSchema against owned media IDs, duration bounds,
-    max 4K output dimensions, and voice preservation invariants.
+    max 4K output dimensions, stabilized/timed ranges, and voice preservation invariants.
     """
     errors: list[str] = []
 
@@ -35,5 +41,12 @@ def validate_editing_plan(
                     errors.append(f"Operation {idx}: start_seconds {op.start_seconds} >= media duration {max_dur}.")
                 elif op.end_seconds > max_dur + 0.25:
                     op.end_seconds = round(max_dur, 3)
+        elif isinstance(op, (TimedVideoAdjustmentOperation, TimedAudioAdjustmentOperation)):
+            if op.end_seconds <= op.start_seconds:
+                errors.append(f"Operation {idx}: timed adjustment end_seconds ({op.end_seconds}) must exceed start_seconds ({op.start_seconds}).")
+        elif isinstance(op, TransformOperation):
+            for r in op.stabilize_ranges:
+                if r.end_seconds <= r.start_seconds:
+                    errors.append(f"Operation {idx}: stabilize range {r.start_seconds}..{r.end_seconds} is invalid.")
 
     return len(errors) == 0, errors, plan

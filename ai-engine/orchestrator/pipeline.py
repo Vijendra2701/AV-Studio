@@ -128,7 +128,17 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
             if not src_path.is_file():
                 raise FileNotFoundError(f"Source file missing: {m.original_filename}")
 
-            if m.analysis_status != "completed" or not m.analysis_json:
+            if (
+                m.analysis_status != "completed"
+                or not m.analysis_json
+                or (
+                    m.media_type == "video"
+                    and (
+                        "stabilization_profile" not in m.analysis_json
+                        or "quality_profile" not in m.analysis_json
+                    )
+                )
+            ):
                 analysis: dict[str, Any] = {}
                 if m.media_type == "video":
                     analysis = analyze_video_content(
@@ -216,6 +226,11 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
             audio_preference=payload.get("audio_preference"),
             explicit_editing_style=payload.get("editing_style") or None,
             generate_youtube_package=bool(payload.get("generate_youtube_package", False)),
+            stabilization_mode=str(payload.get("stabilization_mode") or "auto"),
+            quality_enhancement_mode=str(payload.get("quality_enhancement_mode") or "auto"),
+            current_playback_seconds=payload.get("current_playback_seconds"),
+            selected_start_seconds=payload.get("selected_start_seconds"),
+            selected_end_seconds=payload.get("selected_end_seconds"),
         )
 
         if reference and intent.color_preset in (None, "professional_corporate", "product_ad"):
@@ -382,7 +397,26 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
                     locked = await get_locked_project_asset(db, storage, user_id=user_id, project_id=project.id, role="bgm")
                     if locked:
                         music_file_path = locked[1]
-                    else:
+                    elif intent.internet_search_enabled:
+                        try:
+                            sel_cue = await search_agent.acquire_music(
+                                db,
+                                storage,
+                                user_id=user_id,
+                                project_id=project.id,
+                                work_dir=work_dir,
+                                mood=op.mood,
+                                search_query=f"{op.mood} instrumental",
+                                duration_seconds=max(10.0, (op.end_seconds or 30.0) - op.start_seconds + 2.0),
+                                strict_cc0_only=intent.strict_cc0_only,
+                                allow_internet=True,
+                            )
+                            music_file_path = sel_cue.file_path
+                            op.external_asset_id = sel_cue.external_asset_id
+                            op.licence_record_id = sel_cue.licence_record_id
+                        except Exception:
+                            music_file_path = None
+                    if not music_file_path or not music_file_path.is_file():
                         est_dur = plan.target_duration_seconds or sum(
                             (t.end_seconds - t.start_seconds) for t in plan.operations if isinstance(t, TrimOperation)
                         ) or 30.0

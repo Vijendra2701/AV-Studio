@@ -17,6 +17,7 @@ from av_backend.schemas.editing_plan import (
     CameraMotionOperation,
     ColorGradeOperation,
     EditingPlanSchema,
+    FreezeFrameOperation,
     KeyframeAnimationOperation,
     LogoOverlayOperation,
     MemeEffectOperation,
@@ -26,6 +27,8 @@ from av_backend.schemas.editing_plan import (
     SoundEffectOperation,
     SplitScreenOperation,
     TextOverlayOperation,
+    TimedAudioAdjustmentOperation,
+    TimedVideoAdjustmentOperation,
     TransformOperation,
     TransitionOperation,
     TrimOperation,
@@ -38,8 +41,10 @@ from av_video.effects.filter_builder import (
     build_enhancement_filters,
     build_keyframe_motion_filters,
     build_scale_pad_or_reframe,
+    build_timed_video_adjustment_filters,
     build_transform_filters,
 )
+from av_video.effects.stabilizer import STABILIZATION_PRESETS, render_stabilized_source_clip
 from av_video.graphics.motion_graphics import (
     render_motion_graphic_png,
     engagement_frames,
@@ -166,6 +171,90 @@ class RenderOutput:
     vtt_path: Path | None = None
 
 
+def _apply_freeze_frames(
+    merged_path: Path,
+    freeze_ops: list[FreezeFrameOperation],
+    work_dir: Path,
+    target_fps: float,
+    ffmpeg_bin: str,
+    ffprobe_bin: str,
+) -> tuple[Path, float]:
+    """Insert frame-accurate frozen hold frames with matching silence while keeping speech/video in sync."""
+    cur_path = merged_path
+    cur_probe = probe_media(cur_path, ffprobe_bin=ffprobe_bin)
+    cur_dur = float(cur_probe.duration_seconds or 0.0)
+    if cur_dur <= 0.2:
+        return cur_path, cur_dur
+
+    for fi, fop in enumerate(sorted(freeze_ops, key=lambda x: x.at_seconds)[:4]):
+        at_t = max(0.05, min(cur_dur - 0.05, float(fop.at_seconds)))
+        fdur = max(0.3, min(10.0, float(fop.duration_seconds)))
+        still_png = work_dir / f"freeze_frame_{fi}.png"
+        _run_ffmpeg(
+            [ffmpeg_bin, "-y", "-ss", f"{at_t:.3f}", "-i", str(cur_path), "-frames:v", "1", "-q:v", "2", str(still_png)],
+            cwd=work_dir,
+        )
+        out_f = work_dir / f"merged_frozen_{fi}.mp4"
+        fps_str = f"{max(24.0, target_fps):.2f}"
+        parts: list[str] = []
+        concat_labels: list[str] = []
+        has_pre = at_t > 0.08
+        has_post = cur_dur - at_t > 0.08
+        parts.append(f"[1:v]fps={fps_str},format=yuv420p,setsar=1,trim=0:{fdur:.3f},setpts=PTS-STARTPTS[fv]")
+        parts.append(f"anullsrc=channel_layout=stereo:sample_rate=48000,atrim=0:{fdur:.3f},asetpts=PTS-STARTPTS[fa]")
+        if has_pre:
+            parts.append(f"[0:v]trim=0:{at_t:.3f},setpts=PTS-STARTPTS[v_pre]")
+            parts.append(f"[0:a]atrim=0:{at_t:.3f},asetpts=PTS-STARTPTS[a_pre]")
+            concat_labels.extend(["[v_pre]", "[a_pre]"])
+        concat_labels.extend(["[fv]", "[fa]"])
+        if has_post:
+            parts.append(f"[0:v]trim={at_t:.3f}:{cur_dur:.3f},setpts=PTS-STARTPTS[v_post]")
+            parts.append(f"[0:a]atrim={at_t:.3f}:{cur_dur:.3f},asetpts=PTS-STARTPTS[a_post]")
+            concat_labels.extend(["[v_post]", "[a_post]"])
+        seg_n = len(concat_labels) // 2
+        parts.append(f"{''.join(concat_labels)}concat=n={seg_n}:v=1:a=1[v_frz][a_frz]")
+        _run_ffmpeg(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-i",
+                str(cur_path),
+                "-loop",
+                "1",
+                "-t",
+                f"{fdur:.3f}",
+                "-i",
+                str(still_png),
+                "-filter_complex",
+                ";".join(parts),
+                "-map",
+                "[v_frz]",
+                "-map",
+                "[a_frz]",
+                "-c:v",
+                "libx264",
+                "-preset",
+                "veryfast",
+                "-crf",
+                "18",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                str(out_f),
+            ],
+            cwd=work_dir,
+        )
+        cur_path = out_f
+        p_new = probe_media(cur_path, ffprobe_bin=ffprobe_bin)
+        cur_dur = float(p_new.duration_seconds or (cur_dur + fdur))
+    return cur_path, cur_dur
+
+
 def _run_ffmpeg(cmd: list[str], cwd: Path, timeout_sec: int = 900) -> None:
     logger.info("Executing FFmpeg command (%d args) in %s", len(cmd), cwd.name)
     proc = subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, timeout=timeout_sec, shell=False)
@@ -209,6 +298,9 @@ def execute_editing_plan(
     enhance_ops = [op for op in plan.operations if isinstance(op, VideoEnhancementOperation)]
     keyframe_ops = [op for op in plan.operations if isinstance(op, KeyframeAnimationOperation)]
     transition_ops = [op for op in plan.operations if isinstance(op, TransitionOperation)]
+    freeze_ops = sorted([op for op in plan.operations if isinstance(op, FreezeFrameOperation)], key=lambda x: x.at_seconds)
+    timed_video_ops = [op for op in plan.operations if isinstance(op, TimedVideoAdjustmentOperation)]
+    timed_audio_ops = [op for op in plan.operations if isinstance(op, TimedAudioAdjustmentOperation)]
     text_ops = [op for op in plan.operations if isinstance(op, TextOverlayOperation)]
     logo_ops = [op for op in plan.operations if isinstance(op, LogoOverlayOperation)]
     music_ops = [op for op in plan.operations if isinstance(op, BackgroundMusicOperation)]
@@ -266,15 +358,45 @@ def execute_editing_plan(
 
         smart_reframe = any(t.smart_reframe_face_track for t in transform_ops)
 
+        # Prioritize genuine two-pass Vid.stab camera stabilization BEFORE creative effects & scaling
+        effective_src = src_path
+        effective_start = clip.start_seconds
+        raw_dur = max(0.2, clip.end_seconds - clip.start_seconds)
+        used_vidstab = False
+        stab_op = next(
+            (t for t in transform_ops if t.stabilize and t.stabilization_strength not in {"none", "off"} and not t.stabilize_ranges),
+            None,
+        )
+        if stab_op is not None and media_type == "video":
+            stab_clip_out = work_dir / f"stab_src_{idx:03d}.mp4"
+            stab_res = render_stabilized_source_clip(
+                src_path=src_path,
+                dst_path=stab_clip_out,
+                start_seconds=clip.start_seconds,
+                raw_duration=raw_dur,
+                level=stab_op.stabilization_strength if stab_op.stabilization_strength != "none" else "medium",
+                work_dir=work_dir,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            if stab_res and stab_res.is_file():
+                effective_src = stab_res
+                effective_start = 0.0
+                used_vidstab = True
+
         vfilters: list[str] = []
         if media_type == "image":
             # Convert static image to timed video clip with optional Ken Burns motion
             vfilters.extend(build_scale_pad_or_reframe(target_w, target_h, probe.width, probe.height, smart_reframe=True))
             kf = keyframe_ops[0] if keyframe_ops else KeyframeAnimationOperation(effect="ken_burns_zoom_in")
             vfilters.extend(build_keyframe_motion_filters(kf, target_w, target_h, target_fps, seg_dur))
+            for enh in enhance_ops:
+                vfilters.extend(build_enhancement_filters(enh, ffmpeg_bin=ffmpeg_bin))
         else:
             for t in transform_ops:
-                vfilters.extend(build_transform_filters(t, probe.width, probe.height))
+                vfilters.extend(build_transform_filters(t, probe.width, probe.height, skip_inline_deshake=used_vidstab))
+            # Denoise, deblur, low-light boost & WB run on native pixels BEFORE Lanczos upscaling
+            for enh in enhance_ops:
+                vfilters.extend(build_enhancement_filters(enh, ffmpeg_bin=ffmpeg_bin))
             vfilters.extend(build_scale_pad_or_reframe(target_w, target_h, probe.width, probe.height, smart_reframe, cx, cy))
             if clip.reverse:
                 vfilters.append("reverse")
@@ -282,8 +404,6 @@ def execute_editing_plan(
                 vfilters.append(f"setpts={1.0 / clip.speed:.4f}*PTS")
             vfilters.append(f"fps={target_fps:.2f}")
 
-        for enh in enhance_ops:
-            vfilters.extend(build_enhancement_filters(enh))
         for cg in color_ops:
             vfilters.extend(build_color_grade_filters(cg))
         vfilters.append("format=yuv420p")
@@ -347,11 +467,11 @@ def execute_editing_plan(
                     ffmpeg_bin,
                     "-y",
                     "-ss",
-                    f"{clip.start_seconds:.3f}",
+                    f"{effective_start:.3f}",
                     "-t",
                     f"{raw_dur:.3f}",
                     "-i",
-                    str(src_path),
+                    str(effective_src),
                     "-vf",
                     vf_str,
                     "-af",
@@ -375,11 +495,11 @@ def execute_editing_plan(
                     ffmpeg_bin,
                     "-y",
                     "-ss",
-                    f"{clip.start_seconds:.3f}",
+                    f"{effective_start:.3f}",
                     "-t",
                     f"{raw_dur:.3f}",
                     "-i",
-                    str(src_path),
+                    str(effective_src),
                     "-f",
                     "lavfi",
                     "-t",
@@ -417,10 +537,13 @@ def execute_editing_plan(
     if progress_cb:
         progress_cb(52.0, "Stitching clips and transitions")
 
+    boundary_transitions = [op for op in transition_ops if op.at_seconds is None]
+    timed_transitions = [op for op in transition_ops if op.at_seconds is not None]
+
     merged_path = work_dir / "merged_base.mp4"
     if len(segment_paths) == 1:
         merged_path = segment_paths[0]
-    elif transition_ops:
+    elif boundary_transitions:
         # Chain xfade + acrossfade sequentially
         inputs: list[str] = []
         for sp in segment_paths:
@@ -430,7 +553,7 @@ def execute_editing_plan(
         cur_a = "[0:a]"
         accum_dur = segment_durations[0]
         for i in range(1, len(segment_paths)):
-            tr = transition_ops[min(i - 1, len(transition_ops) - 1)]
+            tr = boundary_transitions[min(i - 1, len(boundary_transitions) - 1)]
             tr_name = resolve_xfade_name(tr.style)
             tr_dur = min(tr.duration_seconds, max(0.05, min(accum_dur, segment_durations[i]) * 0.4))
             audio_tr_dur = min(tr_dur + 0.35, min(accum_dur, segment_durations[i]) * 0.45) if tr.style in {"j_cut", "l_cut", "audio_crossfade"} else tr_dur
@@ -492,7 +615,14 @@ def execute_editing_plan(
     base_probe = probe_media(merged_path, ffprobe_bin=ffprobe_bin)
     total_dur = base_probe.duration_seconds or sum(segment_durations)
 
-    # Stage 3: Compositing (Split screen / PIP / Overlays / Subtitles / Audio ducking / Final Encode)
+    # Stage 2.5: Freeze frames inserted at requested timestamps while keeping audio/video synced
+    if freeze_ops:
+        fps_eff = raw_fps if raw_fps > 0 else float(base_probe.fps or 30.0)
+        merged_path, total_dur = _apply_freeze_frames(
+            merged_path, freeze_ops, work_dir, fps_eff, ffmpeg_bin, ffprobe_bin
+        )
+
+    # Stage 3: Compositing (Split screen / PIP / Range Stab / Timed Video / Overlays / Subtitles / Audio)
     if progress_cb:
         progress_cb(70.0, "Compositing overlays, subtitles, and audio mix")
 
@@ -501,6 +631,72 @@ def execute_editing_plan(
     filter_parts = []
     cur_v = "[0:v]"
     cur_a = "[0:a]"
+    target_fps = raw_fps if raw_fps > 0 else float(base_probe.fps or 30.0)
+
+    # Range-only Stabilization ("Apply stabilisation only between 5 and 15 seconds")
+    for t_op in transform_ops:
+        for sri, sr in enumerate(t_op.stabilize_ranges[:4]):
+            s0 = max(0.0, min(total_dur - 0.2, sr.start_seconds))
+            s1 = min(total_dur, max(s0 + 0.2, sr.end_seconds))
+            r_span = s1 - s0
+            if r_span < 0.2:
+                continue
+            range_stab_out = work_dir / f"range_stab_{sri}.mp4"
+            res_rs = render_stabilized_source_clip(
+                src_path=merged_path,
+                dst_path=range_stab_out,
+                start_seconds=s0,
+                raw_duration=r_span,
+                level=sr.level if sr.level in STABILIZATION_PRESETS else "high",
+                work_dir=work_dir,
+                ffmpeg_bin=ffmpeg_bin,
+            )
+            if res_rs and res_rs.is_file():
+                inputs.extend(["-i", str(res_rs)])
+                rsi = next_idx
+                next_idx += 1
+                filter_parts.append(f"[{rsi}:v]setpts=PTS-STARTPTS+{s0:.3f}/TB[rsv_{sri}]")
+                filter_parts.append(f"{cur_v}[rsv_{sri}]overlay=0:0:eof_action=pass:repeatlast=0:enable='between(t,{s0:.3f},{s1:.3f})'[v_rstab_{sri}]")
+                cur_v = f"[v_rstab_{sri}]"
+            else:
+                preset = STABILIZATION_PRESETS.get(sr.level, STABILIZATION_PRESETS["high"])
+                filter_parts.append(f"{cur_v}split=2[rsm_{sri}][rss_{sri}]")
+                filter_parts.append(f"[rss_{sri}]deshake=rx={preset['deshake_rx']}:ry={preset['deshake_ry']}[rsd_{sri}]")
+                filter_parts.append(f"[rsm_{sri}][rsd_{sri}]overlay=0:0:enable='between(t,{s0:.3f},{s1:.3f})'[v_rstab_{sri}]")
+                cur_v = f"[v_rstab_{sri}]"
+
+    # Timed Video Quality Adjustments ("Improve brightness from 10 to 20 seconds")
+    for tvi, vop in enumerate(timed_video_ops[:6]):
+        s0 = max(0.0, min(total_dur - 0.1, vop.start_seconds))
+        s1 = min(total_dur, max(s0 + 0.15, vop.end_seconds))
+        t_filters = build_timed_video_adjustment_filters(vop, ffmpeg_bin=ffmpeg_bin)
+        if t_filters:
+            filter_parts.append(f"{cur_v}split=2[tvm_{tvi}][tve_{tvi}]")
+            filter_parts.append(f"[tve_{tvi}]{','.join(t_filters)}[tvo_{tvi}]")
+            filter_parts.append(f"[tvm_{tvi}][tvo_{tvi}]overlay=0:0:enable='between(t,{s0:.3f},{s1:.3f})'[v_tv_{tvi}]")
+            cur_v = f"[v_tv_{tvi}]"
+
+    # Localized Transitions at Exact Timestamps ("Add a transition at 12 seconds")
+    for lti, ltr in enumerate(timed_transitions[:6]):
+        at_s = max(0.1, min(total_dur - 0.1, ltr.at_seconds or 1.0))
+        half_d = max(0.15, min(1.0, ltr.duration_seconds * 0.5))
+        t0 = max(0.0, at_s - half_d)
+        t1 = min(total_dur, at_s + half_d)
+        st_name = (ltr.style or "cross_dissolve").lower()
+        filter_parts.append(f"{cur_v}split=2[ltm_{lti}][lte_{lti}]")
+        if "flash" in st_name or "white" in st_name:
+            f_str = "eq=brightness=0.38:contrast=0.88"
+        elif "fade" in st_name or "black" in st_name:
+            f_str = "eq=brightness=-0.42:contrast=0.85"
+        elif "glitch" in st_name:
+            f_str = "rgbashift=rh=10:bh=-10,eq=saturation=1.25"
+        elif "zoom" in st_name or "whip" in st_name:
+            f_str = f"crop=iw*0.85:ih*0.85:(iw-ow)/2:(ih-oh)/2,scale={target_w}:{target_h}:flags=lanczos"
+        else:
+            f_str = "gblur=sigma=5,eq=brightness=0.06:contrast=1.08"
+        filter_parts.append(f"[lte_{lti}]{f_str}[lto_{lti}]")
+        filter_parts.append(f"[ltm_{lti}][lto_{lti}]overlay=0:0:enable='between(t,{t0:.3f},{t1:.3f})'[v_ltr_{lti}]")
+        cur_v = f"[v_ltr_{lti}]"
 
     # Optional Split-screen
     if split_ops and split_ops[0].secondary_source_id in source_paths:
@@ -695,13 +891,19 @@ def execute_editing_plan(
         en = min(total_dur, pop.end_seconds if pop.end_seconds else total_dur)
         if en <= st + 0.1:
             continue
-        if pop.mode == "background_blur":
+        if pop.mode in {"background_blur", "background_replace"}:
             cw = max(120, int(target_w * 0.72) // 2 * 2)
             ch = max(120, int(target_h * 0.78) // 2 * 2)
             cx = (target_w - cw) // 2
             cy = (target_h - ch) // 2
             filter_parts.append(f"{cur_v}split=2[bg_raw_{bi_p}][fg_raw_{bi_p}]")
-            filter_parts.append(f"[bg_raw_{bi_p}]boxblur=16:2[bg_bl_{bi_p}]")
+            if pop.mode == "background_replace":
+                filter_parts.append(
+                    f"[bg_raw_{bi_p}]gblur=sigma=20,eq=brightness=-0.05:saturation=0.25,"
+                    f"drawbox=x=0:y=0:w=iw:h=ih:color=#1E1B4B@0.55:t=fill[bg_bl_{bi_p}]"
+                )
+            else:
+                filter_parts.append(f"[bg_raw_{bi_p}]boxblur=16:2[bg_bl_{bi_p}]")
             filter_parts.append(f"[fg_raw_{bi_p}]crop={cw}:{ch}:{cx}:{cy}[fg_c_{bi_p}]")
             filter_parts.append(f"[bg_bl_{bi_p}][fg_c_{bi_p}]overlay={cx}:{cy}:enable='between(t,{st:.2f},{en:.2f})'[v_priv_{bi_p}]")
             cur_v = f"[v_priv_{bi_p}]"
@@ -746,53 +948,112 @@ def execute_editing_plan(
         filter_parts.append(f"{cur_v}[{si}:v]overlay=x='{x_expr}':y='{gy}':enable='between(t,{st:.2f},{en:.2f})'[v_mg_{gi}]")
         cur_v = f"[v_mg_{gi}]"
 
-    # Optional Logo / User-requested Brand Watermark
+    # Optional Logo / User-requested Brand Watermark (with optional timestamp bounds)
     if logo_ops and logo_file_path and logo_file_path.is_file():
-        lop = logo_ops[0]
-        inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", str(logo_file_path)])
-        si = next_idx
-        next_idx += 1
-        logo_w = max(48, int(target_w * lop.scale_width_ratio) // 2 * 2)
-        margin = max(20, int(min(target_w, target_h) * 0.035))
-        pos_expr = {
-            "top_left": f"{margin}:{margin}",
-            "top_right": f"W-w-{margin}:{margin}",
-            "bottom_left": f"{margin}:H-h-{margin}",
-            "bottom_right": f"W-w-{margin}:H-h-{margin}",
-        }[lop.position]
-        filter_parts.append(
-            f"[{si}:v]scale={logo_w}:-1,format=rgba,colorchannelmixer=aa={lop.opacity:.2f}[logo_s]"
-        )
-        filter_parts.append(f"{cur_v}[logo_s]overlay={pos_expr}[v_logo]")
-        cur_v = "[v_logo]"
+        for li, lop in enumerate(logo_ops[:3]):
+            inputs.extend(["-loop", "1", "-t", f"{total_dur:.3f}", "-i", str(logo_file_path)])
+            si = next_idx
+            next_idx += 1
+            logo_w = max(48, int(target_w * lop.scale_width_ratio) // 2 * 2)
+            margin = max(20, int(min(target_w, target_h) * 0.035))
+            pos_expr = {
+                "top_left": f"{margin}:{margin}",
+                "top_right": f"W-w-{margin}:{margin}",
+                "bottom_left": f"{margin}:H-h-{margin}",
+                "bottom_right": f"W-w-{margin}:H-h-{margin}",
+            }[lop.position]
+            filter_parts.append(
+                f"[{si}:v]scale={logo_w}:-1,format=rgba,colorchannelmixer=aa={lop.opacity:.2f}[logo_s_{li}]"
+            )
+            if lop.start_seconds > 0 or lop.end_seconds is not None:
+                l_end = min(total_dur, lop.end_seconds if lop.end_seconds is not None else total_dur)
+                filter_parts.append(f"{cur_v}[logo_s_{li}]overlay={pos_expr}:enable='between(t,{lop.start_seconds:.2f},{l_end:.2f})'[v_logo_{li}]")
+            else:
+                filter_parts.append(f"{cur_v}[logo_s_{li}]overlay={pos_expr}[v_logo_{li}]")
+            cur_v = f"[v_logo_{li}]"
 
-    if abs(plan.voice_policy.pitch_semitones) > 0.01 and not heard_source:
+    timed_pitch_ops = [op for op in timed_audio_ops if op.action == "pitch_shift" and abs(op.pitch_semitones) > 0.05] if source_audio == "include" else []
+    if (abs(plan.voice_policy.pitch_semitones) > 0.01 or timed_pitch_ops) and not heard_source:
         raise ValueError("No source audio found to change. Select a video with sound.")
 
-    # Optional Background Music with Automatic Ducking under Speech
-    if music_ops and music_file_path and music_file_path.is_file():
-        mop = music_ops[0]
-        inputs.extend(["-stream_loop", "-1", "-t", f"{total_dur + 0.25:.3f}", "-i", str(music_file_path)])
-        si = next_idx
-        next_idx += 1
-        fade_out_start = max(0.0, total_dur - mop.fade_out_seconds)
-        music_chain = (
-            f"[{si}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS,"
-            f"afade=t=in:st=0:d={mop.fade_in_seconds:.2f},"
-            f"afade=t=out:st={fade_out_start:.2f}:d={mop.fade_out_seconds:.2f},"
-            f"volume={mop.volume:.3f}[bgm]"
+    # Timed Voice Adjustments (mute ranges & segment-scoped pitch shifting)
+    mute_ops = [op for op in timed_audio_ops if op.action == "mute"]
+    for mi_a, mop_a in enumerate(mute_ops[:6]):
+        mst = max(0.0, min(total_dur - 0.05, mop_a.start_seconds))
+        men = min(total_dur, max(mst + 0.05, mop_a.end_seconds))
+        filter_parts.append(f"{cur_a}volume=enable='between(t,{mst:.3f},{men:.3f})':volume=0[a_tmute_{mi_a}]")
+        cur_a = f"[a_tmute_{mi_a}]"
+
+    for pi_a, pop_a in enumerate(timed_pitch_ops[:3]):
+        pst = max(0.0, min(total_dur - 0.1, pop_a.start_seconds))
+        pen = min(total_dur, max(pst + 0.1, pop_a.end_seconds))
+        ratio = 2.0 ** (pop_a.pitch_semitones / 12.0)
+        comp = max(0.5, min(2.0, 1.0 / ratio))
+        seg_labels: list[str] = []
+        split_labels: list[str] = []
+        has_pre = pst > 0.04
+        has_post = (total_dur - pen) > 0.04
+        n_parts = 1 + (1 if has_pre else 0) + (1 if has_post else 0)
+        if has_pre:
+            split_labels.append(f"[apre_{pi_a}]")
+        split_labels.append(f"[apmid_{pi_a}]")
+        if has_post:
+            split_labels.append(f"[apost_{pi_a}]")
+        filter_parts.append(f"{cur_a}asplit={n_parts}{''.join(split_labels)}")
+        if has_pre:
+            filter_parts.append(f"[apre_{pi_a}]atrim=0:{pst:.3f},asetpts=PTS-STARTPTS[aspre_{pi_a}]")
+            seg_labels.append(f"[aspre_{pi_a}]")
+        filter_parts.append(
+            f"[apmid_{pi_a}]atrim={pst:.3f}:{pen:.3f},asetpts=PTS-STARTPTS,"
+            f"asetrate={int(round(48000 * ratio))},aresample=48000,atempo={comp:.4f}[asmid_{pi_a}]"
         )
-        filter_parts.append(music_chain)
-        if source_audio == "replace":
-            # Map only the uploaded track. Never mix speech into a replacement.
-            filter_parts.append("[bgm]anull[a_mix]")
-        elif mop.duck_under_speech:
-            filter_parts.append(f"{cur_a}asplit=2[voice_main][voice_sc]")
-            filter_parts.append("[bgm][voice_sc]sidechaincompress=threshold=0.03:ratio=6:attack=80:release=450[bgm_ducked]")
-            filter_parts.append("[voice_main][bgm_ducked]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a_mix]")
-        else:
-            filter_parts.append(f"{cur_a}[bgm]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a_mix]")
-        cur_a = "[a_mix]"
+        seg_labels.append(f"[asmid_{pi_a}]")
+        if has_post:
+            filter_parts.append(f"[apost_{pi_a}]atrim={pen:.3f}:{total_dur:.3f},asetpts=PTS-STARTPTS[aspost_{pi_a}]")
+            seg_labels.append(f"[aspost_{pi_a}]")
+        filter_parts.append(
+            f"{''.join(seg_labels)}concat=n={len(seg_labels)}:v=0:a=1,apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS[a_tpitch_{pi_a}]"
+        )
+        cur_a = f"[a_tpitch_{pi_a}]"
+
+    # Background Music (supports full-video track OR multiple timestamped cues + speech-ducking cues)
+    duck_boost_ops = [op for op in timed_audio_ops if op.action in {"duck_music", "boost_music"}]
+    if music_ops and music_file_path and music_file_path.is_file():
+        for mi_idx, mop in enumerate(music_ops[:4]):
+            m_st = max(0.0, min(total_dur - 0.1, mop.start_seconds))
+            m_en = min(total_dur, mop.end_seconds if mop.end_seconds is not None else total_dur)
+            cue_dur = max(0.2, m_en - m_st)
+            fade_in = min(mop.fade_in_seconds, cue_dur * 0.35)
+            fade_out = min(mop.fade_out_seconds, cue_dur * 0.35)
+            fade_out_start = max(0.0, cue_dur - fade_out)
+            delay_ms = int(round(m_st * 1000))
+            inputs.extend(["-stream_loop", "-1", "-t", f"{cue_dur + 0.25:.3f}", "-i", str(music_file_path)])
+            si = next_idx
+            next_idx += 1
+            music_chain = (
+                f"[{si}:a]aresample=48000,aformat=channel_layouts=stereo,atrim=0:{cue_dur:.3f},asetpts=PTS-STARTPTS,"
+                f"afade=t=in:st=0:d={fade_in:.2f},"
+                f"afade=t=out:st={fade_out_start:.2f}:d={fade_out:.2f},"
+                f"volume={mop.volume:.3f}"
+            )
+            if delay_ms > 0:
+                music_chain += f",adelay={delay_ms}|{delay_ms}"
+            music_chain += f",apad=whole_dur={total_dur:.3f},atrim=0:{total_dur:.3f},asetpts=PTS-STARTPTS"
+            for db_op in duck_boost_ops:
+                ds = max(0.0, min(total_dur - 0.05, db_op.start_seconds))
+                de = min(total_dur, max(ds + 0.05, db_op.end_seconds))
+                music_chain += f",volume=enable='between(t,{ds:.3f},{de:.3f})':volume={db_op.volume_factor:.3f}"
+            music_chain += f"[bgm_{mi_idx}]"
+            filter_parts.append(music_chain)
+            if source_audio == "replace" and mi_idx == 0:
+                filter_parts.append(f"[bgm_{mi_idx}]anull[a_mix_{mi_idx}]")
+            elif mop.duck_under_speech and source_audio != "replace":
+                filter_parts.append(f"{cur_a}asplit=2[voice_main_{mi_idx}][voice_sc_{mi_idx}]")
+                filter_parts.append(f"[bgm_{mi_idx}][voice_sc_{mi_idx}]sidechaincompress=threshold=0.03:ratio=6:attack=80:release=450[bgm_ducked_{mi_idx}]")
+                filter_parts.append(f"[voice_main_{mi_idx}][bgm_ducked_{mi_idx}]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a_mix_{mi_idx}]")
+            else:
+                filter_parts.append(f"{cur_a}[bgm_{mi_idx}]amix=inputs=2:duration=first:dropout_transition=2:normalize=0[a_mix_{mi_idx}]")
+            cur_a = f"[a_mix_{mi_idx}]"
 
     # Optional Sound Effects & Environmental Ambience (rain, comedy SFX, whoosh, etc.)
     for sfi, sop in enumerate(sfx_ops[:5]):

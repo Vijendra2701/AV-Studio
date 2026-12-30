@@ -5,9 +5,11 @@ from __future__ import annotations
 from av_backend.schemas.editing_plan import (
     ColorGradeOperation,
     KeyframeAnimationOperation,
+    TimedVideoAdjustmentOperation,
     TransformOperation,
     VideoEnhancementOperation,
 )
+from av_video.effects.stabilizer import STABILIZATION_PRESETS, has_cas_filter
 
 COLOR_PRESET_PARAMS: dict[str, dict[str, float]] = {
     "none": {"brightness": 0.0, "contrast": 1.0, "saturation": 1.0, "gamma": 1.0, "temp": 0.0, "vignette": 0.0},
@@ -78,7 +80,12 @@ def build_scale_pad_or_reframe(
     return filters
 
 
-def build_transform_filters(op: TransformOperation, src_w: int | None = None, src_h: int | None = None) -> list[str]:
+def build_transform_filters(
+    op: TransformOperation,
+    src_w: int | None = None,
+    src_h: int | None = None,
+    skip_inline_deshake: bool = False,
+) -> list[str]:
     filters: list[str] = []
     if op.crop_box_normalized and src_w and src_h:
         bx, by, bw, bh = op.crop_box_normalized
@@ -97,9 +104,9 @@ def build_transform_filters(op: TransformOperation, src_w: int | None = None, sr
         filters.append("hflip")
     if op.flip_vertical:
         filters.append("vflip")
-    if op.stabilize:
-        # Lightweight temporal smoothing fallback compatible with all FFmpeg builds without two-pass files
-        filters.append("deshake=rx=16:ry=16")
+    if op.stabilize and not skip_inline_deshake and not op.stabilize_ranges:
+        preset = STABILIZATION_PRESETS.get(op.stabilization_strength or "medium", STABILIZATION_PRESETS["medium"])
+        filters.append(f"deshake=rx={preset['deshake_rx']}:ry={preset['deshake_ry']}")
     return filters
 
 
@@ -137,21 +144,79 @@ def build_color_grade_filters(op: ColorGradeOperation) -> list[str]:
     return filters
 
 
-def build_enhancement_filters(op: VideoEnhancementOperation) -> list[str]:
+def build_enhancement_filters(op: VideoEnhancementOperation, ffmpeg_bin: str = "ffmpeg") -> list[str]:
+    if op.quality_mode == "off" and not (
+        op.denoise or op.low_light_boost or op.overexposed_recovery or op.deblur
+        or op.sharpen > 0.01 or op.background_blur or op.frame_interpolate_fps
+        or abs(op.brightness) > 0.01 or abs(op.contrast - 1.0) > 0.02
+    ):
+        return []
+
     filters: list[str] = []
-    if op.denoise:
-        filters.append("hqdn3d=2.0:1.5:3.0:2.5")
+    if op.flicker_reduction:
+        filters.append("deflicker=mode=am:size=5")
+
+    if op.denoise or op.quality_mode == "maximum":
+        if op.quality_mode == "maximum":
+            filters.append("hqdn3d=2.0:1.5:3.0:2.2")
+        else:
+            filters.append("hqdn3d=1.6:1.2:2.4:1.8")
+    elif op.deblock and not op.deblur:
+        filters.append("hqdn3d=0.6:0.5:1.0:0.8")
+
+    # Exposure, shadow lift, highlight recovery & skin-safe clarity
+    br = op.brightness
+    con = op.contrast
+    sat = op.saturation
+    gam = 1.0
     if op.low_light_boost:
-        filters.append("eq=brightness=0.08:gamma=1.22:contrast=1.06")
-    if op.overexposed_recovery:
-        filters.append("eq=brightness=-0.06:gamma=0.86:contrast=1.08")
-    if op.sharpen > 0.01 or op.deblur:
-        amt = max(op.sharpen, 0.7 if op.deblur else 0.0)
-        filters.append(f"unsharp=5:5:{min(2.0, amt):.2f}:5:5:0.0")
+        br = min(0.30, br + 0.075)
+        gam = max(gam, 1.22)
+        con = max(con, 1.06)
+    elif op.overexposed_recovery:
+        br = max(-0.25, br - 0.055)
+        gam = min(gam, 0.88)
+        con = max(con, 1.06)
+    if abs(br) > 0.005 or abs(con - 1.0) > 0.01 or abs(sat - 1.0) > 0.01 or abs(gam - 1.0) > 0.01:
+        filters.append(f"eq=brightness={br:.3f}:contrast={con:.3f}:saturation={sat:.3f}:gamma={gam:.3f}")
+
+    if abs(op.white_balance_rs) > 0.015 or abs(op.white_balance_gs) > 0.015 or abs(op.white_balance_bs) > 0.015:
+        filters.append(
+            f"colorbalance=rs={op.white_balance_rs:.3f}:gs={op.white_balance_gs:.3f}:bs={op.white_balance_bs:.3f}:"
+            f"rm={op.white_balance_rs * 0.5:.3f}:gm={op.white_balance_gs * 0.5:.3f}:bm={op.white_balance_bs * 0.5:.3f}"
+        )
+
+    sharp_amt = max(
+        op.sharpen,
+        0.65 if op.deblur else (0.35 if op.quality_mode == "maximum" else (0.22 if op.quality_mode == "high" else 0.0)),
+    )
+    if sharp_amt > 0.01 or op.face_clarity > 0.05:
+        if has_cas_filter(ffmpeg_bin):
+            cas_str = min(0.85, max(sharp_amt * 0.55, op.face_clarity * 0.42))
+            filters.append(f"cas=strength={cas_str:.2f}")
+        if sharp_amt > 0.35:
+            k_sz = 7 if op.deblur else 5
+            unsharp_amt = min(1.4, sharp_amt * (1.15 if op.deblur else 0.70))
+            filters.append(f"unsharp={k_sz}:{k_sz}:{unsharp_amt:.2f}:3:3:0.0")
+
     if op.background_blur:
         filters.append("boxblur=luma_radius=1:luma_power=1")
     if op.frame_interpolate_fps and op.frame_interpolate_fps >= 24.0:
         filters.append(f"minterpolate=fps={int(round(op.frame_interpolate_fps))}:mi_mode=blend")
+    return filters
+
+
+def build_timed_video_adjustment_filters(op: TimedVideoAdjustmentOperation, ffmpeg_bin: str = "ffmpeg") -> list[str]:
+    filters: list[str] = []
+    if op.low_light_boost or abs(op.brightness) > 0.005 or abs(op.contrast - 1.0) > 0.01 or abs(op.saturation - 1.0) > 0.01:
+        br = min(0.35, op.brightness + (0.09 if op.low_light_boost else 0.0))
+        gam = 1.24 if op.low_light_boost else 1.0
+        filters.append(f"eq=brightness={br:.3f}:contrast={op.contrast:.3f}:saturation={op.saturation:.3f}:gamma={gam:.3f}")
+    if op.sharpen > 0.05:
+        if has_cas_filter(ffmpeg_bin):
+            filters.append(f"cas=strength={min(0.6, op.sharpen * 0.4):.2f}")
+        else:
+            filters.append(f"unsharp=5:5:{min(1.5, op.sharpen):.2f}:3:3:0.0")
     return filters
 
 

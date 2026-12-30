@@ -41,6 +41,7 @@ from av_backend.schemas.api_models import (
     FeedbackRequest,
     MediaLicenceRecordResponse,
     ProcessingJobResponse,
+    ProjectCleanupRequest,
     ProjectCreateRequest,
     ProjectResponse,
     ProjectVersionResponse,
@@ -54,6 +55,7 @@ from av_backend.services.asset_manager import (
     get_project_sources_and_licences,
     prune_unreferenced_external_assets,
 )
+from av_backend.services.storage_accounting import recompute_user_storage_bytes
 from av_backend.services.storage_service import StorageService
 from av_backend.workers.job_runner import job_coordinator
 from av_video.subtitles.subtitle_builder import SubtitleSegment
@@ -186,6 +188,7 @@ async def _remove_selected(db, user_id, ids, history_only):
 
     storage = StorageService()
     keys = set()
+    recoverable_bytes = 0
     for model, fields in (
         (SourceMedia, ("storage_key", "thumbnail_storage_key", "proxy_storage_key")),
         (ProjectVersion, ("output_storage_key", "preview_thumbnail_key", "subtitle_srt_key", "subtitle_vtt_key")),
@@ -199,23 +202,146 @@ async def _remove_selected(db, user_id, ids, history_only):
             for field in fields:
                 key = getattr(row, field)
                 if key and key.startswith(f"users/{user_id}/"):
-                    keys.add(key)
+                    if key not in keys:
+                        keys.add(key)
+                        p = storage.resolve_key(key, hydrate_from_remote=False)
+                        if p.is_file():
+                            recoverable_bytes += int(p.stat().st_size)
     uploads = (await db.scalars(select(UploadSession).where(
         UploadSession.user_id == user_id, UploadSession.project_id.in_(ids)))).all()
     for upload in uploads:
         if upload.status == "active":
             raise HTTPException(409, "An upload is still active.")
+    job_rows = (await db.scalars(select(ProcessingJob.id).where(
+        ProcessingJob.user_id == user_id, ProcessingJob.project_id.in_(ids)))).all()
     await record_audit(db, "project.delete", "project", user_id=user_id,
                        resource_id=next(iter(ids)) if len(ids) == 1 else None,
                        details={"count": len(ids)})
     await db.execute(delete(Project).where(Project.user_id == user_id, Project.id.in_(ids)))
     await db.flush()
     await prune_unreferenced_external_assets(db, storage, user_id=user_id)
+    user_row = await db.get(User, user_id)
     await db.commit()
     # File keys are unique per asset. Only release files after database commit.
     for key in keys:
         storage.delete_key(key)
-    return {"deleted": True}
+    for jid in job_rows:
+        try:
+            wdir = storage.root / "users" / user_id / "work" / jid
+            if wdir.is_dir():
+                shutil.rmtree(wdir, ignore_errors=True)
+        except OSError:
+            pass
+    if user_row is not None:
+        await recompute_user_storage_bytes(db, storage, user_row)
+        await db.commit()
+    return {"deleted": True, "affected_projects": len(ids), "affected_files": len(keys), "recoverable_bytes": recoverable_bytes}
+
+
+@router.post("/cleanup")
+async def cleanup_projects(
+    payload: ProjectCleanupRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+) -> dict:
+    """Preview (dry_run) or safely clean up failed, completed, cancelled, selected, or all projects/chats."""
+    stmt = select(Project).where(Project.user_id == user.id)
+    if payload.scope == "selected":
+        if not payload.project_ids:
+            return {
+                "scope": payload.scope, "action": payload.action, "dry_run": payload.dry_run,
+                "affected_projects": 0, "affected_files": 0, "recoverable_bytes": 0,
+                "skipped_active_count": 0, "deleted": False, "project_ids": [],
+            }
+        stmt = stmt.where(Project.id.in_(set(payload.project_ids)))
+    elif payload.scope in {"failed", "completed", "cancelled"}:
+        stmt = stmt.where(Project.status == payload.scope)
+
+    candidates = (await db.scalars(stmt)).all()
+    if not candidates:
+        return {
+            "scope": payload.scope, "action": payload.action, "dry_run": payload.dry_run,
+            "affected_projects": 0, "affected_files": 0, "recoverable_bytes": 0,
+            "skipped_active_count": 0, "deleted": False, "project_ids": [],
+        }
+
+    cand_ids = {p.id for p in candidates}
+    active_job_pids = set(
+        (await db.scalars(select(ProcessingJob.project_id).where(
+            ProcessingJob.user_id == user.id,
+            ProcessingJob.project_id.in_(cand_ids),
+            ProcessingJob.status.in_(["running", "queued"]),
+        ))).all()
+    )
+    active_up_pids = set(
+        (await db.scalars(select(UploadSession.project_id).where(
+            UploadSession.user_id == user.id,
+            UploadSession.project_id.in_(cand_ids),
+            UploadSession.status == "active",
+        ))).all()
+    )
+    protected = active_job_pids | active_up_pids
+    eligible_ids = [p.id for p in candidates if p.id not in protected]
+    skipped_active = len(cand_ids & protected)
+
+    if not eligible_ids:
+        if payload.dry_run:
+            return {
+                "scope": payload.scope, "action": payload.action, "dry_run": True,
+                "affected_projects": 0, "affected_files": 0, "recoverable_bytes": 0,
+                "skipped_active_count": skipped_active, "deleted": False, "project_ids": [],
+            }
+        raise HTTPException(409, "All matching projects currently have active jobs or uploads running.")
+
+    storage = StorageService()
+    file_count = 0
+    rec_bytes = 0
+    if payload.action == "delete_projects":
+        seen_k: set[str] = set()
+        for model, fields in (
+            (SourceMedia, ("storage_key", "thumbnail_storage_key", "proxy_storage_key")),
+            (ProjectVersion, ("output_storage_key", "preview_thumbnail_key", "subtitle_srt_key", "subtitle_vtt_key")),
+            (ExportFile, ("storage_key",)),
+            (YouTubeContentPackage, ("thumbnail_storage_key",)),
+            (YouTubeThumbnailVariant, ("storage_key",)),
+        ):
+            rows = (await db.scalars(select(model).where(
+                model.project_id.in_(eligible_ids), model.user_id == user.id))).all()
+            for r in rows:
+                for field in fields:
+                    k = getattr(r, field)
+                    if k and k not in seen_k:
+                        seen_k.add(k)
+                        file_count += 1
+                        p = storage.resolve_key(k, hydrate_from_remote=False)
+                        if p.is_file():
+                            rec_bytes += int(p.stat().st_size)
+
+    if payload.dry_run:
+        return {
+            "scope": payload.scope,
+            "action": payload.action,
+            "dry_run": True,
+            "affected_projects": len(eligible_ids),
+            "affected_files": file_count,
+            "recoverable_bytes": rec_bytes,
+            "skipped_active_count": skipped_active,
+            "deleted": False,
+            "project_ids": eligible_ids,
+        }
+
+    res = await _remove_selected(db, user.id, eligible_ids, payload.action == "clear_chats")
+    return {
+        "scope": payload.scope,
+        "action": payload.action,
+        "dry_run": False,
+        "affected_projects": len(eligible_ids),
+        "affected_files": res.get("affected_files", file_count),
+        "recoverable_bytes": res.get("recoverable_bytes", rec_bytes),
+        "skipped_active_count": skipped_active,
+        "deleted": True,
+        "project_ids": eligible_ids,
+    }
 
 
 @router.post("/manage/{action}")
@@ -358,6 +484,11 @@ async def start_autonomous_edit(
                 "audio_preference": payload.audio_preference,
                 "editing_style": payload.editing_style,
                 "generate_youtube_package": payload.generate_youtube_package,
+                "stabilization_mode": payload.stabilization_mode,
+                "quality_enhancement_mode": payload.quality_enhancement_mode,
+                "current_playback_seconds": payload.current_playback_seconds,
+                "selected_start_seconds": payload.selected_start_seconds,
+                "selected_end_seconds": payload.selected_end_seconds,
                 "client_request_id": payload.client_request_id,
             },
         )

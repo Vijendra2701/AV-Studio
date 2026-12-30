@@ -309,7 +309,9 @@ class UploadAndEditWorker @AssistedInject constructor(
                         audioPreference = task.audioPreference,
                         editingStyle = task.editingStyle,
                         generateYoutubePackage = task.generateYoutubePackage,
-                        clientRequestId = task.workId
+                        clientRequestId = task.workId,
+                        stabilizationMode = task.stabilizationMode,
+                        qualityEnhancementMode = task.qualityEnhancementMode
                     )
                 )
 

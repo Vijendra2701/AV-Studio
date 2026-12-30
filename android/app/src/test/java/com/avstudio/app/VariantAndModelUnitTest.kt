@@ -7,13 +7,21 @@ import com.avstudio.app.data.UploadFatalException
 import com.avstudio.app.data.local.AvStudioDatabase
 import com.avstudio.app.services.JobMonitorWorker
 import com.avstudio.core.model.AppUpdateInfoDto
+import com.avstudio.core.model.DeleteAccountRequestDto
 import com.avstudio.core.model.EditInstructionDto
 import com.avstudio.core.model.ExportRequestDto
 import com.avstudio.core.model.InitUploadDto
+import com.avstudio.core.model.MemoryClearResponseDto
+import com.avstudio.core.model.ProjectCleanupRequestDto
+import com.avstudio.core.model.ProjectCleanupResponseDto
 import com.avstudio.core.model.ProjectDto
+import com.avstudio.core.model.StorageCategoryDto
+import com.avstudio.core.model.StorageCleanResponseDto
+import com.avstudio.core.model.StorageSummaryDto
 import com.avstudio.core.model.ThumbnailVariantDto
 import com.avstudio.core.model.UploadSessionDto
 import com.avstudio.core.model.VersionCompareDto
+import com.avstudio.core.model.WipeUserResultDto
 import com.avstudio.core.model.YouTubeContentPackageDto
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.ResponseBody.Companion.toResponseBody
@@ -59,13 +67,26 @@ class VariantAndModelUnitTest {
             instruction = "Add emotional music",
             editingStyle = "professional_youtube",
             generateYoutubePackage = true,
-            clientRequestId = "req-123"
+            clientRequestId = "req-123",
+            stabilizationMode = "high",
+            qualityEnhancementMode = "maximum",
+            currentPlaybackSeconds = 4.2,
+            selectedStartSeconds = 2.0,
+            selectedEndSeconds = 6.0
         )
         assertTrue(instr.internetSearchEnabled)
         assertTrue(instr.strictCc0Only)
         assertEquals("professional_youtube", instr.editingStyle)
         assertTrue(instr.generateYoutubePackage)
         assertEquals("req-123", instr.clientRequestId)
+        assertEquals("high", instr.stabilizationMode)
+        assertEquals("maximum", instr.qualityEnhancementMode)
+        assertEquals(4.2, instr.currentPlaybackSeconds ?: 0.0, 0.01)
+        assertEquals("auto", state.stabilizationMode)
+        assertEquals("auto", state.qualityEnhancementMode)
+        assertEquals(6, STABILIZATION_MODES.size)
+        assertEquals(4, QUALITY_ENHANCEMENT_MODES.size)
+        assertEquals("01:25.2", formatTimestampSec(85.2))
         assertEquals("replace_with_music", audioPreferenceParam("song"))
         assertEquals("add_background_music", audioPreferenceParam("add_background_music"))
         assertEquals("change_voice", audioPreferenceParam("narrator_pro"))
@@ -121,16 +142,44 @@ class VariantAndModelUnitTest {
         assertEquals("Validating final video...", JobMonitorWorker.formatStageText("checking_quality", "QA", 90))
         assertNotNull(AvStudioDatabase.MIGRATION_1_2)
         assertNotNull(AvStudioDatabase.MIGRATION_2_3)
+        assertNotNull(AvStudioDatabase.MIGRATION_3_4)
 
         val upd = AppUpdateInfoDto(
-            latestVersionName = "1.0.7",
-            latestVersionCode = 8,
-            apkDownloadUrl = "https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.7/AV-Studio.apk",
-            liteApkDownloadUrl = "https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.7/AV-Studio-Lite.apk",
+            latestVersionName = "1.0.8",
+            latestVersionCode = 9,
+            apkDownloadUrl = "https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.8/AV-Studio.apk",
+            liteApkDownloadUrl = "https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.8/AV-Studio-Lite.apk",
             expectedSigningSha256 = "58c450aa",
             releasePageUrl = "https://github.com/Vijendra2701/AV-Studio/releases/latest"
         )
-        assertEquals(8, upd.latestVersionCode)
+        assertEquals(9, upd.latestVersionCode)
+
+        val storageSum = StorageSummaryDto(
+            totalQuotaBytes = 314_572_800L,
+            usedBytes = 10_485_760L,
+            remainingBytes = 304_087_040L,
+            categories = listOf(StorageCategoryDto("uploaded_videos", "Uploaded Videos", 2, 10_485_760L))
+        )
+        assertEquals(10_485_760L, storageSum.usedBytes)
+        val cleanPreview = StorageCleanResponseDto(
+            category = "temporary_files",
+            dryRun = true,
+            cleared = false,
+            affectedFiles = 4,
+            recoverableBytes = 2048L,
+            summary = storageSum
+        )
+        assertTrue(cleanPreview.dryRun)
+        val cleanupReq = ProjectCleanupRequestDto(scope = "failed", action = "delete_projects", dryRun = true)
+        assertEquals("failed", cleanupReq.scope)
+        val cleanupRes = ProjectCleanupResponseDto(scope = "cancelled", affectedProjects = 2, affectedFiles = 5, recoverableBytes = 1024L, deleted = true)
+        assertEquals(2, cleanupRes.affectedProjects)
+        val wipeRes = WipeUserResultDto(dryRun = true, deleted = false, affectedProjects = 3, affectedFiles = 9, recoverableBytes = 4096L)
+        assertEquals(3, wipeRes.affectedProjects)
+        val delReq = DeleteAccountRequestDto(password = "secret123", dryRun = false)
+        assertEquals("secret123", delReq.password)
+        val memRes = MemoryClearResponseDto(dryRun = false, cleared = true, affectedRecords = 7)
+        assertTrue(memRes.cleared)
     }
 
     @Test

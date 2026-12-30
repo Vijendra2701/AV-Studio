@@ -67,6 +67,11 @@ data class AppUiState(
     val lastInputMode: String = "text",
     val lastInternetOptions: InternetMediaOptions = InternetMediaOptions(),
     val lastAudioPreference: String = "follow_command",
+    val stabilizationMode: String = "auto",
+    val qualityEnhancementMode: String = "auto",
+    val currentPlaybackSeconds: Double? = null,
+    val selectedStartSeconds: Double? = null,
+    val selectedEndSeconds: Double? = null,
     val pipelineState: ProcessingPipelineState = ProcessingPipelineState.IDLE,
     val pipelineMessage: String? = null,
     val activePendingUpload: PendingUploadJobEntity? = null,
@@ -91,7 +96,8 @@ data class AppUiState(
     val downloadedUpdateFile: File? = null,
     val updateError: String? = null,
     val updateStatusMessage: String? = null,
-    val installedCertPrefix: String? = null
+    val installedCertPrefix: String? = null,
+    val storageSummary: StorageSummaryDto? = null
 )
 
 @HiltViewModel
@@ -349,8 +355,172 @@ class AppViewModel @Inject constructor(
             tokenStore.clearSession()
             cacheDao.clearProjects()
             cacheDao.clearJobs()
+            cacheDao.clearPendingUploads()
             _state.update { AppUiState(onboardingSeen = it.onboardingSeen, themeMode = it.themeMode, backendBaseUrl = it.backendBaseUrl) }
             onDone()
+        }
+    }
+
+    fun logoutAllDevices(onDone: () -> Unit) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching { api.logoutAllDevices() }
+            tokenStore.clearSession()
+            cacheDao.clearProjects()
+            cacheDao.clearJobs()
+            cacheDao.clearPendingUploads()
+            _state.update { AppUiState(onboardingSeen = it.onboardingSeen, themeMode = it.themeMode, backendBaseUrl = it.backendBaseUrl, statusBanner = "Logged out from all devices.") }
+            onDone()
+        }
+    }
+
+    fun updateUserProfile(displayName: String, preferredLanguage: String) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching {
+                api.updateProfile(UpdateProfileRequestDto(displayName.trim(), preferredLanguage))
+            }.onSuccess { updated ->
+                settingsStore.setLanguage(updated.preferredLanguage)
+                tokenStore.saveSession(
+                    tokenStore.getAccessToken().orEmpty(),
+                    tokenStore.getRefreshToken().orEmpty(),
+                    updated.userId,
+                    updated.email,
+                    updated.displayName
+                )
+                _state.update {
+                    it.copy(
+                        isBusy = false,
+                        userProfile = updated,
+                        language = updated.preferredLanguage,
+                        statusBanner = "Profile updated."
+                    )
+                }
+            }.onFailure { err ->
+                _state.update { it.copy(isBusy = false, errorBanner = "Profile update failed: ${err.message}") }
+            }
+        }
+    }
+
+    fun changePassword(currentPassword: String, newPassword: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching {
+                api.changePassword(ChangePasswordRequestDto(currentPassword, newPassword))
+            }.onSuccess {
+                _state.update { it.copy(isBusy = false, statusBanner = "Password updated. Other device sessions signed out.") }
+                onDone()
+            }.onFailure { err ->
+                val msg = if (err is retrofit2.HttpException && err.code() == 401) {
+                    "Current password is incorrect."
+                } else {
+                    "Password update failed: ${err.message}"
+                }
+                _state.update { it.copy(isBusy = false, errorBanner = msg) }
+            }
+        }
+    }
+
+    fun previewClearAiMemory(onResult: (MemoryClearResponseDto) -> Unit) {
+        viewModelScope.launch {
+            runCatching { api.clearAiMemory(dryRun = true) }
+                .onSuccess(onResult)
+                .onFailure { err -> _state.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
+    fun executeClearAiMemory() {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching { api.clearAiMemory(dryRun = false) }
+                .onSuccess { res ->
+                    refreshDashboard()
+                    _state.update { it.copy(isBusy = false, statusBanner = "Cleared ${res.affectedRecords} AI memory items & reference styles.") }
+                }
+                .onFailure { err -> _state.update { it.copy(isBusy = false, errorBanner = err.message) } }
+        }
+    }
+
+    fun previewDeletePersonalData(onResult: (WipeUserResultDto) -> Unit) {
+        viewModelScope.launch {
+            runCatching { api.deletePersonalData(DeletePersonalDataRequestDto(dryRun = true)) }
+                .onSuccess(onResult)
+                .onFailure { err -> _state.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
+    fun executeDeletePersonalData() {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching { api.deletePersonalData(DeletePersonalDataRequestDto(dryRun = false)) }
+                .onSuccess { res ->
+                    cacheDao.clearProjects()
+                    cacheDao.clearJobs()
+                    cacheDao.clearUploadCheckpoints()
+                    cacheDao.clearPendingUploads()
+                    clearLocalAppTempFiles()
+                    _state.update {
+                        it.copy(
+                            isBusy = false,
+                            projects = emptyList(),
+                            activeProject = null,
+                            projectMedia = emptyList(),
+                            projectVersions = emptyList(),
+                            projectLicences = emptyList(),
+                            conversation = emptyList(),
+                            activeJob = null,
+                            activePendingUpload = null,
+                            brandKits = emptyList(),
+                            voiceProfiles = emptyList(),
+                            preferences = emptyList(),
+                            referenceStyles = emptyList(),
+                            generatedAssets = emptyList(),
+                            exports = emptyList(),
+                            youtubePackage = null,
+                            versionCompare = null,
+                            statusBanner = "Deleted all personal data (${res.affectedProjects} projects, ${res.affectedFiles} files). Account stays active."
+                        )
+                    }
+                    refreshDashboard()
+                }
+                .onFailure { err ->
+                    val msg = if (err is retrofit2.HttpException && err.code() == 409)
+                        "Wait for active jobs or uploads to finish before deleting personal data." else err.message
+                    _state.update { it.copy(isBusy = false, errorBanner = msg) }
+                }
+        }
+    }
+
+    fun previewDeleteAccount(onResult: (WipeUserResultDto) -> Unit) {
+        viewModelScope.launch {
+            runCatching { api.deleteAccountPermanent(DeleteAccountRequestDto(password = "", dryRun = true)) }
+                .onSuccess(onResult)
+                .onFailure { err -> _state.update { it.copy(errorBanner = err.message) } }
+        }
+    }
+
+    fun deleteAccountWithPassword(password: String, onDone: () -> Unit) {
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null) }
+            runCatching {
+                api.deleteAccountPermanent(DeleteAccountRequestDto(password = password, dryRun = false))
+            }.onSuccess {
+                tokenStore.clearSession()
+                cacheDao.clearProjects()
+                cacheDao.clearJobs()
+                cacheDao.clearUploadCheckpoints()
+                cacheDao.clearPendingUploads()
+                clearLocalAppTempFiles()
+                _state.update { AppUiState(onboardingSeen = it.onboardingSeen, themeMode = it.themeMode, backendBaseUrl = it.backendBaseUrl, statusBanner = "Account and all associated data permanently deleted.") }
+                onDone()
+            }.onFailure { err ->
+                val msg = when {
+                    err is retrofit2.HttpException && err.code() == 401 -> "Incorrect password. Re-authentication required."
+                    err is retrofit2.HttpException && err.code() == 409 -> "Wait for active jobs to finish before deleting account."
+                    else -> "Account deletion failed: ${err.message}"
+                }
+                _state.update { it.copy(isBusy = false, errorBanner = msg) }
+            }
         }
     }
 
@@ -360,6 +530,7 @@ class AppViewModel @Inject constructor(
             tokenStore.clearSession()
             cacheDao.clearProjects()
             cacheDao.clearJobs()
+            cacheDao.clearPendingUploads()
             _state.update { AppUiState(onboardingSeen = it.onboardingSeen, themeMode = it.themeMode, backendBaseUrl = it.backendBaseUrl) }
             onDone()
         }
@@ -368,6 +539,7 @@ class AppViewModel @Inject constructor(
     fun refreshDashboard() {
         viewModelScope.launch {
             runCatching { api.getMe() }.onSuccess { me -> _state.update { it.copy(userProfile = me) } }
+            runCatching { api.getStorageSummary() }.onSuccess { sum -> _state.update { it.copy(storageSummary = sum) } }
             runCatching { api.listProjects() }.onSuccess { list ->
                 _state.update { it.copy(projects = list) }
                 cacheDao.upsertProjects(list.map {
@@ -381,6 +553,132 @@ class AppViewModel @Inject constructor(
             runCatching { api.listGeneratedAssets() }.onSuccess { assets -> _state.update { it.copy(generatedAssets = assets) } }
             fetchCapabilities()
         }
+    }
+
+    fun previewProjectsCleanup(scope: String, action: String, projectIds: List<String>, onResult: (ProjectCleanupResponseDto) -> Unit) {
+        viewModelScope.launch {
+            runCatching {
+                api.cleanupProjects(ProjectCleanupRequestDto(scope = scope, action = action, projectIds = projectIds, dryRun = true))
+            }.onSuccess(onResult)
+                .onFailure { err -> _state.update { it.copy(errorBanner = err.message ?: "Preview failed") } }
+        }
+    }
+
+    fun executeProjectsCleanup(scope: String, action: String, projectIds: List<String>) {
+        if (_state.value.isBusy) return
+        _state.update { it.copy(isBusy = true, errorBanner = null, statusBanner = null) }
+        viewModelScope.launch {
+            try {
+                val res = api.cleanupProjects(
+                    ProjectCleanupRequestDto(scope = scope, action = action, projectIds = projectIds, dryRun = false)
+                )
+                val removedIds = res.projectIds.toSet()
+                val isDelete = action == "delete_projects"
+                if (isDelete) {
+                    removedIds.forEach { id ->
+                        cacheDao.deleteProject(id)
+                        cacheDao.deleteProjectJobs(id)
+                        cacheDao.deleteUploadCheckpoints(id)
+                        cacheDao.deletePendingUploadsForProject(id)
+                    }
+                }
+                _state.update { old ->
+                    val activeAffected = old.activeProject?.id in removedIds
+                    val resetActive = activeAffected && isDelete
+                    old.copy(
+                        isBusy = false,
+                        projects = if (isDelete) old.projects.filterNot { it.id in removedIds } else old.projects,
+                        activeProject = if (resetActive) null else old.activeProject,
+                        activeJob = if (resetActive) null else old.activeJob,
+                        projectVersions = if (resetActive) emptyList() else old.projectVersions,
+                        projectLicences = if (resetActive) emptyList() else old.projectLicences,
+                        projectMedia = if (resetActive) emptyList() else old.projectMedia,
+                        exports = if (resetActive) emptyList() else old.exports,
+                        youtubePackage = if (resetActive) null else old.youtubePackage,
+                        versionCompare = if (resetActive) null else old.versionCompare,
+                        conversation = if (activeAffected) emptyList() else old.conversation,
+                        voiceTranscriptDraft = if (activeAffected) "" else old.voiceTranscriptDraft,
+                        statusBanner = buildString {
+                            append(if (isDelete) "Deleted ${res.affectedProjects} project(s)" else "Cleared chat for ${res.affectedProjects} project(s)")
+                            if (res.skippedActiveCount > 0) append(" (${res.skippedActiveCount} active skipped safely)")
+                        }
+                    )
+                }
+                refreshDashboard()
+            } catch (e: Exception) {
+                val msg = if (e is retrofit2.HttpException && e.code() == 409)
+                    "Wait for active uploads, edits and exports to finish." else (e.message ?: "Cleanup failed.")
+                _state.update { it.copy(isBusy = false, errorBanner = msg) }
+                refreshDashboard()
+            }
+        }
+    }
+
+    fun previewStorageClean(category: String, onResult: (StorageCleanResponseDto) -> Unit) {
+        viewModelScope.launch {
+            runCatching { api.cleanStorage(StorageCleanRequestDto(category = category, dryRun = true)) }
+                .onSuccess { res ->
+                    val localBytes = computeLocalTempBytes(category)
+                    onResult(
+                        res.copy(
+                            recoverableBytes = res.recoverableBytes + localBytes,
+                            affectedFiles = res.affectedFiles + (if (localBytes > 0L) 1 else 0)
+                        )
+                    )
+                }
+                .onFailure { err -> _state.update { it.copy(errorBanner = "Storage check failed: ${err.message}") } }
+        }
+    }
+
+    fun executeStorageClean(category: String) {
+        if (_state.value.isBusy) return
+        viewModelScope.launch {
+            _state.update { it.copy(isBusy = true, errorBanner = null, statusBanner = null) }
+            runCatching {
+                api.cleanStorage(StorageCleanRequestDto(category = category, dryRun = false))
+            }.onSuccess { res ->
+                when (category) {
+                    "cache" -> context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+                    "temporary_files" -> clearLocalAppTempFiles()
+                    "all_storage" -> {
+                        clearLocalAppTempFiles()
+                        context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+                    }
+                }
+                _state.update { old ->
+                    old.copy(
+                        isBusy = false,
+                        storageSummary = res.summary,
+                        userProfile = old.userProfile?.copy(storageUsedBytes = res.summary.usedBytes),
+                        statusBanner = buildString {
+                            append("Cleaned ${res.affectedFiles} item(s)")
+                            if (res.skippedActiveCount > 0) append(" • ${res.skippedActiveCount} in-use item(s) protected")
+                        }
+                    )
+                }
+                refreshDashboard()
+            }.onFailure { err ->
+                _state.update { it.copy(isBusy = false, errorBanner = "Storage clean failed: ${err.message}") }
+            }
+        }
+    }
+
+    private fun computeLocalTempBytes(category: String): Long {
+        fun dirBytes(f: File): Long {
+            if (!f.exists()) return 0L
+            return f.walkTopDown().filter { it.isFile }.sumOf { it.length() }
+        }
+        return when (category) {
+            "cache" -> dirBytes(context.cacheDir)
+            "temporary_files" -> dirBytes(File(context.filesDir, "staged_uploads")) + dirBytes(context.cacheDir)
+            "all_storage" -> dirBytes(File(context.filesDir, "staged_uploads")) + dirBytes(context.cacheDir)
+            else -> 0L
+        }
+    }
+
+    private fun clearLocalAppTempFiles() {
+        context.cacheDir.listFiles()?.forEach { it.deleteRecursively() }
+        File(context.filesDir, "staged_uploads").takeIf { it.exists() }?.deleteRecursively()
     }
 
     fun manageProjects(ids: List<String>, historyOnly: Boolean) {
@@ -464,6 +762,9 @@ class AppViewModel @Inject constructor(
                         activePendingUpload = pending,
                         pipelineState = resolvedState,
                         canRetryEditOnly = retryEditOnly,
+                        currentPlaybackSeconds = null,
+                        selectedStartSeconds = null,
+                        selectedEndSeconds = null,
                         uploadProgress = if (resolvedState.isUploadStage) 0f else null,
                         uploadStatusText = if (resolvedState.isUploadStage) ProcessingStateMachine.formatStageText(resolvedState) else null
                     )
@@ -472,6 +773,47 @@ class AppViewModel @Inject constructor(
             }.onFailure { err ->
                 _state.update { it.copy(isBusy = false, errorBanner = err.message) }
             }
+        }
+    }
+
+    fun setEnhancementModes(stabilizationMode: String? = null, qualityEnhancementMode: String? = null) {
+        _state.update {
+            it.copy(
+                stabilizationMode = stabilizationMode ?: it.stabilizationMode,
+                qualityEnhancementMode = qualityEnhancementMode ?: it.qualityEnhancementMode
+            )
+        }
+    }
+
+    fun captureCurrentPlaybackTimestamp(seconds: Double) {
+        _state.update { it.copy(currentPlaybackSeconds = seconds.coerceAtLeast(0.0)) }
+    }
+
+    fun setSelectedStartTimestamp(seconds: Double) {
+        val safeStart = seconds.coerceAtLeast(0.0)
+        _state.update {
+            it.copy(
+                currentPlaybackSeconds = safeStart,
+                selectedStartSeconds = safeStart,
+                selectedEndSeconds = it.selectedEndSeconds?.takeIf { e -> e > safeStart + 0.1 }
+            )
+        }
+    }
+
+    fun setSelectedEndTimestamp(seconds: Double) {
+        _state.update { st ->
+            val safeEnd = seconds.coerceAtLeast((st.selectedStartSeconds ?: 0.0) + 0.2)
+            st.copy(selectedEndSeconds = safeEnd)
+        }
+    }
+
+    fun clearSelectedTimestamps() {
+        _state.update {
+            it.copy(
+                currentPlaybackSeconds = null,
+                selectedStartSeconds = null,
+                selectedEndSeconds = null
+            )
         }
     }
 
@@ -488,6 +830,8 @@ class AppViewModel @Inject constructor(
         audioPreference: String = "follow_command",
         editingStyle: String? = null,
         generateYoutubePackage: Boolean = false,
+        stabilizationMode: String = _state.value.stabilizationMode,
+        qualityEnhancementMode: String = _state.value.qualityEnhancementMode,
         onStarted: (String) -> Unit
     ) {
         if (submissionInFlight || _state.value.isBusy) return
@@ -504,7 +848,9 @@ class AppViewModel @Inject constructor(
                 lastCommandText = instruction,
                 lastInputMode = inputMode,
                 lastInternetOptions = internetOptions,
-                lastAudioPreference = audioPreference
+                lastAudioPreference = audioPreference,
+                stabilizationMode = stabilizationMode,
+                qualityEnhancementMode = qualityEnhancementMode
             )
         }
         viewModelScope.launch {
@@ -598,7 +944,9 @@ class AppViewModel @Inject constructor(
                     retryCount = 0,
                     errorMessage = null,
                     canRetryEditOnly = false,
-                    updatedAtEpochMs = System.currentTimeMillis()
+                    updatedAtEpochMs = System.currentTimeMillis(),
+                    stabilizationMode = stabilizationMode,
+                    qualityEnhancementMode = qualityEnhancementMode
                 )
                 cacheDao.upsertPendingUploadJob(pendingEntity)
                 cacheDao.upsertJob(
@@ -658,7 +1006,9 @@ class AppViewModel @Inject constructor(
         inputMode: String = "text",
         song: Uri? = null,
         internetOptions: InternetMediaOptions = InternetMediaOptions(),
-        audioPreference: String = "follow_command"
+        audioPreference: String = "follow_command",
+        stabilizationMode: String = _state.value.stabilizationMode,
+        qualityEnhancementMode: String = _state.value.qualityEnhancementMode
     ) {
         val st = _state.value
         val projectId = st.activeProject?.id ?: return
@@ -674,7 +1024,9 @@ class AppViewModel @Inject constructor(
                 lastCommandText = instruction,
                 lastInputMode = inputMode,
                 lastInternetOptions = internetOptions,
-                lastAudioPreference = audioPreference
+                lastAudioPreference = audioPreference,
+                stabilizationMode = stabilizationMode,
+                qualityEnhancementMode = qualityEnhancementMode
             )
         }
         viewModelScope.launch {
@@ -694,7 +1046,12 @@ class AppViewModel @Inject constructor(
                         preserveOriginalVoice = internetOptions.preserveOriginalVoice,
                         autoSyncMedia = internetOptions.autoSyncMedia,
                         audioPreference = audioPreference,
-                        clientRequestId = reqId
+                        clientRequestId = reqId,
+                        stabilizationMode = stabilizationMode,
+                        qualityEnhancementMode = qualityEnhancementMode,
+                        currentPlaybackSeconds = st.currentPlaybackSeconds,
+                        selectedStartSeconds = st.selectedStartSeconds,
+                        selectedEndSeconds = st.selectedEndSeconds
                     )
                 )
                 val job = jobs.first()
@@ -782,7 +1139,9 @@ class AppViewModel @Inject constructor(
             instruction = fallbackCmd,
             inputMode = st.lastInputMode,
             internetOptions = st.lastInternetOptions,
-            audioPreference = st.lastAudioPreference
+            audioPreference = st.lastAudioPreference,
+            stabilizationMode = st.stabilizationMode,
+            qualityEnhancementMode = st.qualityEnhancementMode
         )
     }
 

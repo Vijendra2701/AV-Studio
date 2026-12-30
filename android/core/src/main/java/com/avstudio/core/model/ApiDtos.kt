@@ -153,7 +153,12 @@ data class EditInstructionDto(
     @SerialName("audio_preference") val audioPreference: String? = null,
     @SerialName("editing_style") val editingStyle: String? = null,
     @SerialName("generate_youtube_package") val generateYoutubePackage: Boolean = false,
-    @SerialName("client_request_id") val clientRequestId: String? = null
+    @SerialName("client_request_id") val clientRequestId: String? = null,
+    @SerialName("stabilization_mode") val stabilizationMode: String = "auto",
+    @SerialName("quality_enhancement_mode") val qualityEnhancementMode: String = "auto",
+    @SerialName("current_playback_seconds") val currentPlaybackSeconds: Double? = null,
+    @SerialName("selected_start_seconds") val selectedStartSeconds: Double? = null,
+    @SerialName("selected_end_seconds") val selectedEndSeconds: Double? = null
 )
 
 @Serializable
@@ -432,4 +437,100 @@ data class AppUpdateInfoDto(
     @SerialName("lite_apk_download_url") val liteApkDownloadUrl: String,
     @SerialName("expected_signing_sha256") val expectedSigningSha256: String,
     @SerialName("release_page_url") val releasePageUrl: String
+)
+
+@Serializable
+data class UpdateProfileRequestDto(
+    @SerialName("display_name") val displayName: String,
+    @SerialName("preferred_language") val preferredLanguage: String = "auto"
+)
+
+@Serializable
+data class ChangePasswordRequestDto(
+    @SerialName("current_password") val currentPassword: String,
+    @SerialName("new_password") val newPassword: String
+)
+
+@Serializable
+data class DeletePersonalDataRequestDto(
+    @SerialName("dry_run") val dryRun: Boolean = false
+)
+
+@Serializable
+data class DeleteAccountRequestDto(
+    val password: String = "",
+    @SerialName("dry_run") val dryRun: Boolean = false
+)
+
+@Serializable
+data class ProjectCleanupRequestDto(
+    val scope: String = "selected",
+    val action: String = "delete_projects",
+    @SerialName("project_ids") val projectIds: List<String> = emptyList(),
+    @SerialName("dry_run") val dryRun: Boolean = false
+)
+
+@Serializable
+data class ProjectCleanupResponseDto(
+    val scope: String = "selected",
+    val action: String = "delete_projects",
+    @SerialName("dry_run") val dryRun: Boolean = false,
+    @SerialName("affected_projects") val affectedProjects: Int = 0,
+    @SerialName("affected_files") val affectedFiles: Int = 0,
+    @SerialName("recoverable_bytes") val recoverableBytes: Long = 0L,
+    @SerialName("skipped_active_count") val skippedActiveCount: Int = 0,
+    val deleted: Boolean = false,
+    @SerialName("project_ids") val projectIds: List<String> = emptyList()
+)
+
+@Serializable
+data class StorageCategoryDto(
+    val key: String,
+    val label: String,
+    @SerialName("file_count") val fileCount: Int = 0,
+    val bytes: Long = 0L
+)
+
+@Serializable
+data class StorageSummaryDto(
+    @SerialName("total_quota_bytes") val totalQuotaBytes: Long = 1L,
+    @SerialName("used_bytes") val usedBytes: Long = 0L,
+    @SerialName("remaining_bytes") val remainingBytes: Long = 0L,
+    @SerialName("active_jobs_count") val activeJobsCount: Int = 0,
+    val categories: List<StorageCategoryDto> = emptyList()
+)
+
+@Serializable
+data class StorageCleanRequestDto(
+    val category: String,
+    @SerialName("dry_run") val dryRun: Boolean = false
+)
+
+@Serializable
+data class StorageCleanResponseDto(
+    val category: String,
+    @SerialName("dry_run") val dryRun: Boolean = false,
+    val cleared: Boolean = false,
+    @SerialName("affected_files") val affectedFiles: Int = 0,
+    @SerialName("affected_projects") val affectedProjects: Int = 0,
+    @SerialName("recoverable_bytes") val recoverableBytes: Long = 0L,
+    @SerialName("skipped_active_count") val skippedActiveCount: Int = 0,
+    val summary: StorageSummaryDto = StorageSummaryDto()
+)
+
+@Serializable
+data class WipeUserResultDto(
+    @SerialName("dry_run") val dryRun: Boolean = false,
+    val deleted: Boolean = false,
+    @SerialName("affected_projects") val affectedProjects: Int = 0,
+    @SerialName("affected_files") val affectedFiles: Int = 0,
+    @SerialName("recoverable_bytes") val recoverableBytes: Long = 0L,
+    @SerialName("active_jobs_count") val activeJobsCount: Int = 0
+)
+
+@Serializable
+data class MemoryClearResponseDto(
+    @SerialName("dry_run") val dryRun: Boolean = false,
+    val cleared: Boolean = false,
+    @SerialName("affected_records") val affectedRecords: Int = 0
 )

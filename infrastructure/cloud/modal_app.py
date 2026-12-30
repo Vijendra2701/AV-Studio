@@ -29,18 +29,25 @@ runtime_secret = modal.Secret.from_name(
     ],
 )
 
+# Install OS libs + Python dependencies BEFORE copying source directories so Modal caches the heavy layer
 image = (
     modal.Image.debian_slim(python_version="3.12")
     .apt_install("ffmpeg", "libgl1", "libglib2.0-0", "fonts-noto-core")
+    .add_local_file(ROOT / "pyproject.toml", "/opt/avstudio/pyproject.toml", copy=True)
+    .add_local_file(ROOT / "README.md", "/opt/avstudio/README.md", copy=True)
+    .run_commands(
+        "python -c \"import tomllib; d=tomllib.load(open('/opt/avstudio/pyproject.toml','rb')); "
+        "deps=d['project']['dependencies']+d['project']['optional-dependencies']['asr']; "
+        "open('/tmp/reqs.txt','w').write('\\n'.join(deps))\"",
+        "python -m pip install --no-cache-dir modal==1.7.1 -r /tmp/reqs.txt",
+    )
 )
-for name in ("pyproject.toml", "README.md"):
-    image = image.add_local_file(ROOT / name, f"/opt/avstudio/{name}", copy=True)
 for name in ("backend", "ai-engine", "audio-engine", "video-engine"):
     image = image.add_local_dir(
         ROOT / name, f"/opt/avstudio/{name}", copy=True,
         ignore=["**/__pycache__/**", "**/*.pyc", "**/*.db*", "**/storage/**", "**/tests/**"],
     )
-image = image.run_commands("python -m pip install --no-cache-dir modal==1.7.1 '/opt/avstudio[asr]'")
+image = image.run_commands("python -m pip install --no-cache-dir --no-deps --no-build-isolation -e /opt/avstudio")
 
 ENV = {
     "AV_ENV": "production",

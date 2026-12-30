@@ -11,7 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from av_backend.authentication.service import get_current_user
-from av_backend.database.models import ProcessingJob, User
+from av_backend.database.models import ProcessingJob, Project, User
 from av_backend.database.session import get_db, session_scope
 from av_backend.schemas.api_models import ProcessingJobResponse
 
@@ -74,6 +74,10 @@ async def cancel_job(
         job.status = "cancelled"
         job.current_stage = "cancelled"
         job.stage_message = "Cancelled by user"
+        if job.project_id:
+            proj = await db.scalar(select(Project).where(Project.id == job.project_id, Project.user_id == user.id))
+            if proj and proj.status in {"processing", "queued", "draft"}:
+                proj.status = "cancelled"
         await db.commit()
         await db.refresh(job)
     return _to_job_response(job)

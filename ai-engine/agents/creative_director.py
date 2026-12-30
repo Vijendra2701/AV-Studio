@@ -8,6 +8,7 @@ from typing import Any
 from av_ai.agents.command_understanding import ParsedCommandIntent
 from av_ai.agents.style_presets import EditingStyleProfile, resolve_editing_style
 from av_backend.schemas.editing_plan import ResolutionSpec
+from av_video.effects.stabilizer import resolve_effective_stabilization_level
 
 
 def resolve_dimensions(aspect_ratio: str, resolution_label: str = "1080p", source_w: int = 1080, source_h: int = 1920) -> ResolutionSpec:
@@ -69,6 +70,18 @@ class CreativeDirection:
     denoise_video: bool
     target_shot_duration: float
     style_profile: EditingStyleProfile | None = None
+    stabilization_mode: str = "auto"
+    stabilization_strength: str = "none"
+    quality_enhancement_mode: str = "auto"
+    deblock: bool = False
+    deblur: bool = False
+    flicker_reduction: bool = False
+    overexposed_recovery: bool = False
+    white_balance_rs: float = 0.0
+    white_balance_gs: float = 0.0
+    white_balance_bs: float = 0.0
+    face_clarity: float = 0.0
+    sharpen_amount: float = 0.0
 
 
 def direct_creative_plan(
@@ -129,6 +142,67 @@ def direct_creative_plan(
     has_blur = any(m.get("quality_flags", {}).get("has_blurry_scenes") for m in media_analyses)
     has_faces = any(m.get("has_faces") for m in media_analyses)
 
+    # Stabilisation Mode & Measured Trajectory Analysis (Top Priority — skip already-stable clips unless forced)
+    stab_profiles = [m.get("stabilization_profile") or {} for m in media_analyses if m.get("stabilization_profile")]
+    worst_shake = max(stab_profiles, key=lambda p: float(p.get("shake_score", 0.0)), default=None)
+    if worst_shake is None and has_shaky:
+        worst_shake = {"is_shaky": True, "recommended_level": "medium", "shake_score": 0.35}
+    stab_mode = getattr(intent, "stabilization_mode", "auto")
+    stab_strength = resolve_effective_stabilization_level(
+        stab_mode,
+        worst_shake,
+        explicit_requested=intent.stabilize,
+    )
+    should_stabilize = stab_strength != "none"
+
+    # Intelligent Video Quality Analysis (skip aggressive filters on clean high-quality sources)
+    qual_mode = getattr(intent, "quality_enhancement_mode", "auto")
+    q_profiles = [m.get("quality_profile") or {} for m in media_analyses if m.get("quality_profile")]
+    overall_q = "high" if q_profiles and all(q.get("overall_quality") == "high" for q in q_profiles) else (
+        q_profiles[0].get("overall_quality", "medium") if q_profiles else "medium"
+    )
+    needs_denoise = any(q.get("needs_denoise") for q in q_profiles) or (not q_profiles and (has_blur or has_dark))
+    needs_deblur = any(q.get("needs_deblur") for q in q_profiles) or (not q_profiles and has_blur)
+    needs_low_light = any(q.get("needs_low_light") for q in q_profiles) or has_dark
+    needs_overexposed = any(q.get("needs_highlight_recovery") for q in q_profiles)
+    needs_flicker = any(q.get("needs_flicker_reduction") for q in q_profiles)
+    needs_deblock = any(q.get("needs_deblock") for q in q_profiles)
+    needs_wb = any(q.get("needs_white_balance") for q in q_profiles)
+    wb_rs = float(q_profiles[0].get("wb_rs", 0.0)) if (q_profiles and needs_wb) else 0.0
+    wb_gs = float(q_profiles[0].get("wb_gs", 0.0)) if (q_profiles and needs_wb) else 0.0
+    wb_bs = float(q_profiles[0].get("wb_bs", 0.0)) if (q_profiles and needs_wb) else 0.0
+
+    if qual_mode == "off":
+        denoise_video = False
+        deblur = False
+        low_light_boost = False
+        overexposed_recovery = False
+        flicker_reduction = False
+        deblock = False
+        wb_rs = wb_gs = wb_bs = 0.0
+        sharpen_amount = 0.0
+        face_clarity = 0.0
+    elif qual_mode in {"high", "maximum"}:
+        denoise_video = bool(needs_denoise or qual_mode == "maximum")
+        deblur = True
+        low_light_boost = bool(needs_low_light)
+        overexposed_recovery = bool(needs_overexposed)
+        flicker_reduction = bool(needs_flicker)
+        deblock = True
+        sharpen_amount = 0.70 if qual_mode == "maximum" else 0.50
+        face_clarity = 0.35 if has_faces else 0.0
+    else:
+        # Auto: enhance only detected issues, keep native high-quality footage pristine
+        is_clean_hi = overall_q == "high" and not (needs_denoise or needs_deblur or needs_low_light or needs_overexposed or needs_flicker)
+        denoise_video = bool(needs_denoise and not is_clean_hi)
+        deblur = bool(needs_deblur and not is_clean_hi)
+        low_light_boost = bool(needs_low_light)
+        overexposed_recovery = bool(needs_overexposed)
+        flicker_reduction = bool(needs_flicker)
+        deblock = bool(needs_deblock and not is_clean_hi)
+        sharpen_amount = 0.45 if deblur else (0.22 if denoise_video else 0.0)
+        face_clarity = 0.28 if (has_faces and (deblur or denoise_video or low_light_boost)) else 0.0
+
     target_shot_dur = float(ref.get("avg_shot_duration_seconds") or style_profile.target_shot_duration or 3.0)
     sub_style = intent.subtitle_style or brand.get("caption_style_json", {}).get("style") or prefs.get("preferred_subtitle_style") or style_profile.subtitle_style
 
@@ -149,9 +223,21 @@ def direct_creative_plan(
         subtitle_style=sub_style,
         use_subtitles=intent.subtitles_requested,
         smart_reframe=(has_faces or aspect_ratio in {"9:16", "4:5", "1:1"}) and aspect_ratio != "original",
-        stabilize=intent.stabilize or has_shaky,
-        low_light_boost=has_dark,
-        denoise_video=has_blur or has_dark,
+        stabilize=should_stabilize,
+        low_light_boost=low_light_boost,
+        denoise_video=denoise_video,
         target_shot_duration=target_shot_dur,
         style_profile=style_profile,
+        stabilization_mode=stab_mode,
+        stabilization_strength=stab_strength,
+        quality_enhancement_mode=qual_mode,
+        deblock=deblock,
+        deblur=deblur,
+        flicker_reduction=flicker_reduction,
+        overexposed_recovery=overexposed_recovery,
+        white_balance_rs=wb_rs,
+        white_balance_gs=wb_gs,
+        white_balance_bs=wb_bs,
+        face_clarity=face_clarity,
+        sharpen_amount=sharpen_amount,
     )

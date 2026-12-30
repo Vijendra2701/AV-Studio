@@ -14,6 +14,7 @@ from av_backend.api import (
     jobs_router,
     media_router,
     projects_router,
+    storage_router,
     system_router,
 )
 from av_backend.config import get_settings
@@ -57,6 +58,7 @@ def create_app() -> FastAPI:
     app.include_router(jobs_router.router)
     app.include_router(creative_router.router)
     app.include_router(exports_router.router)
+    app.include_router(storage_router.router)
     return app
 
 

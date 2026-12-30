@@ -34,8 +34,30 @@ interface AvStudioApi {
     @GET("api/v1/auth/me")
     suspend fun getMe(): UserProfileDto
 
+    @PATCH("api/v1/auth/profile")
+    suspend fun updateProfile(@Body body: UpdateProfileRequestDto): UserProfileDto
+
+    @POST("api/v1/auth/change-password")
+    suspend fun changePassword(@Body body: ChangePasswordRequestDto): Map<String, Boolean>
+
+    @POST("api/v1/auth/logout-all")
+    suspend fun logoutAllDevices(): kotlinx.serialization.json.JsonObject
+
+    @POST("api/v1/auth/delete-personal-data")
+    suspend fun deletePersonalData(@Body body: DeletePersonalDataRequestDto): WipeUserResultDto
+
+    @POST("api/v1/auth/account/delete")
+    suspend fun deleteAccountPermanent(@Body body: DeleteAccountRequestDto): WipeUserResultDto
+
     @DELETE("api/v1/auth/account")
     suspend fun deleteAccount(): Map<String, Boolean>
+
+    // Storage Management
+    @GET("api/v1/storage/summary")
+    suspend fun getStorageSummary(): StorageSummaryDto
+
+    @POST("api/v1/storage/clean")
+    suspend fun cleanStorage(@Body body: StorageCleanRequestDto): StorageCleanResponseDto
 
     // System
     @GET("api/v1/system/health")
@@ -88,6 +110,9 @@ interface AvStudioApi {
 
     @POST("api/v1/projects/manage/{action}")
     suspend fun manageProjects(@Path("action") action: String, @Body ids: List<String>): Map<String, Boolean>
+
+    @POST("api/v1/projects/cleanup")
+    suspend fun cleanupProjects(@Body body: ProjectCleanupRequestDto): ProjectCleanupResponseDto
 
     @DELETE("api/v1/projects/{projectId}")
     suspend fun deleteProject(@Path("projectId") projectId: String): Map<String, Boolean>
@@ -197,6 +222,9 @@ interface AvStudioApi {
 
     @POST("api/v1/preferences/reset")
     suspend fun resetPreferences(): Map<String, Boolean>
+
+    @POST("api/v1/memory/clear")
+    suspend fun clearAiMemory(@Query("dry_run") dryRun: Boolean = false): MemoryClearResponseDto
 
     @POST("api/v1/references/analyze")
     suspend fun analyzeReferenceVideo(

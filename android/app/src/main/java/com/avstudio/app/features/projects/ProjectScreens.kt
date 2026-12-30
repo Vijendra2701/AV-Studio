@@ -5,6 +5,7 @@ import com.avstudio.app.ALL_30_EDITING_STYLES
 import com.avstudio.app.AudioChoice
 import com.avstudio.app.InternetMediaOptions
 import com.avstudio.app.InternetMediaOptionsCard
+import com.avstudio.app.VideoEnhancementControlsCard
 import com.avstudio.app.audioInstruction
 import com.avstudio.app.audioPreferenceParam
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -48,7 +49,7 @@ fun NewProjectScreen(
     onStopVoiceRecord: () -> Unit,
     onPlayVoicePreview: () -> Unit,
     onUpdateVoiceDraft: (String) -> Unit,
-    onLaunchProject: (String, String, String, String?, List<PendingUploadItem>, String, String, Int?, InternetMediaOptions, String, String?, Boolean) -> Unit
+    onLaunchProject: (String, String, String, String?, List<PendingUploadItem>, String, String, Int?, InternetMediaOptions, String, String?, Boolean, String, String) -> Unit
 ) {
     val context = LocalContext.current
     var title by remember { mutableStateOf("") }
@@ -58,6 +59,8 @@ fun NewProjectScreen(
     var generateYoutubePkg by remember { mutableStateOf(false) }
     var showAllStylesDialog by remember { mutableStateOf(false) }
     var selectedBrandId by remember { mutableStateOf<String?>(null) }
+    var stabilizationMode by rememberSaveable { mutableStateOf("auto") }
+    var qualityEnhancementMode by rememberSaveable { mutableStateOf("auto") }
     var youtubeLink by rememberSaveable { mutableStateOf("") }
     val youtubeId = remember(youtubeLink) {
         runCatching {
@@ -288,11 +291,18 @@ fun NewProjectScreen(
             }
 
             val missingSong = choice == "song" && pickedItems.none { it.mediaType == "audio" } && !internetOptions.autoSearchInternet
-            Text("3. Internet Media & Audio", style = MaterialTheme.typography.titleMedium)
+            Text("3. Internet Media, Stabilisation & Quality", style = MaterialTheme.typography.titleMedium)
             InternetMediaOptionsCard(
                 options = internetOptions,
                 onChange = { internetOptions = it },
                 defaultExpanded = true
+            )
+            VideoEnhancementControlsCard(
+                stabilizationMode = stabilizationMode,
+                onStabilizationChange = { stabilizationMode = it },
+                qualityMode = qualityEnhancementMode,
+                onQualityChange = { qualityEnhancementMode = it },
+                defaultExpanded = false
             )
             AudioChoice(choice, { choice = it }) { replacing = true; audioPicker.launch(arrayOf("audio/*")) }
             Text(when {
@@ -380,7 +390,9 @@ fun NewProjectScreen(
                             internetOptions,
                             audioPreferenceParam(choice),
                             editingStyle,
-                            generateYoutubePkg
+                            generateYoutubePkg,
+                            stabilizationMode,
+                            qualityEnhancementMode
                         )
                     }
                 },
@@ -401,50 +413,131 @@ fun NewProjectScreen(
 @Composable
 fun ProjectHistoryScreen(
     onManage: (List<String>, Boolean) -> Unit,
+    onPreviewCleanup: (String, String, List<String>, (com.avstudio.core.model.ProjectCleanupResponseDto) -> Unit) -> Unit,
+    onExecuteCleanup: (String, String, List<String>) -> Unit,
     state: AppUiState,
     onBack: () -> Unit,
     onOpenProject: (String) -> Unit
 ) {
-    var pending by remember { mutableStateOf<List<com.avstudio.core.model.ProjectDto>>(emptyList()) }
-    var chatOnly by remember { mutableStateOf(false) }
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var filter by remember { mutableStateOf("all") }
+    var pendingPreview by remember { mutableStateOf<com.avstudio.core.model.ProjectCleanupResponseDto?>(null) }
+    var pendingActionLabel by remember { mutableStateOf("") }
     var menu by remember { mutableStateOf(false) }
     var projectMenu by remember { mutableStateOf<String?>(null) }
-    if (pending.isNotEmpty()) {
-        val label = if (pending.size == 1) "“${pending.first().title}”" else "all ${pending.size} projects"
+
+    fun formatBytesShort(bytes: Long): String = when {
+        bytes >= 1024L * 1024L * 1024L -> String.format("%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        bytes >= 1024L * 1024L -> String.format("%.2f MB", bytes / (1024.0 * 1024.0))
+        bytes >= 1024L -> String.format("%.1f KB", bytes / 1024.0)
+        else -> "$bytes B"
+    }
+
+    fun requestCleanup(scope: String, action: String, ids: List<String>, label: String) {
+        onPreviewCleanup(scope, action, ids) { preview ->
+            pendingActionLabel = label
+            pendingPreview = preview
+        }
+    }
+
+    pendingPreview?.let { preview ->
+        val isChat = preview.action == "clear_chats"
         AlertDialog(
-            onDismissRequest = { pending = emptyList() },
-            title = { Text(if (chatOnly) "Clear chat history?" else "Delete projects?") },
-            text = { Text(if (chatOnly)
-                "Clear chat messages for $label? Uploaded files, saved edits and version history will stay."
-                else "Permanently delete $label, including uploaded project files, edits, chat and cloud exports? Files on your phone and AI Studio assets will stay. This cannot be undone.") },
-            confirmButton = {
-                TextButton(onClick = {
-                    onManage(pending.map { it.id }, chatOnly)
-                    pending = emptyList()
-                }) { Text(if (chatOnly) "Clear chats" else "Delete permanently", color = MaterialTheme.colorScheme.error) }
+            onDismissRequest = { pendingPreview = null },
+            title = { Text(if (isChat) "Confirm Clear Chat History" else "Confirm $pendingActionLabel") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    if (preview.affectedProjects == 0) {
+                        Text(
+                            if (preview.skippedActiveCount > 0)
+                                "No eligible projects can be modified right now (${preview.skippedActiveCount} active project(s) are currently processing and protected)."
+                            else "No matching projects found for this action."
+                        )
+                    } else {
+                        Text("Affected projects: ${preview.affectedProjects}")
+                        if (!isChat) {
+                            Text("Affected files: ${preview.affectedFiles}")
+                            Text("Recoverable storage: ${formatBytesShort(preview.recoverableBytes)}")
+                        } else {
+                            Text("Uploaded media, edited renders, and versions stay safe.")
+                        }
+                        if (preview.skippedActiveCount > 0) {
+                            Text(
+                                "${preview.skippedActiveCount} active project(s) with running jobs will be skipped safely.",
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                        if (!isChat) {
+                            Text("Original files in your mobile gallery will never be deleted.", style = MaterialTheme.typography.bodySmall)
+                        }
+                    }
+                }
             },
-            dismissButton = { TextButton(onClick = { pending = emptyList() }) { Text("Cancel") } }
+            confirmButton = {
+                if (preview.affectedProjects > 0) {
+                    TextButton(onClick = {
+                        onExecuteCleanup(preview.scope, preview.action, preview.projectIds)
+                        if (!isChat) {
+                            selectedIds = selectedIds - preview.projectIds.toSet()
+                        }
+                        pendingPreview = null
+                    }) {
+                        Text(
+                            if (isChat) "Clear Chats" else "Delete (${preview.affectedProjects})",
+                            color = MaterialTheme.colorScheme.error
+                        )
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPreview = null }) {
+                    Text(if (preview.affectedProjects == 0) "Close" else "Cancel")
+                }
+            }
         )
     }
-    var filter by remember { mutableStateOf("all") }
+
     val filtered = remember(state.projects, filter) {
         if (filter == "all") state.projects else state.projects.filter { it.status == filter }
+    }
+    val validSelected = remember(selectedIds, state.projects) {
+        val allIds = state.projects.map { it.id }.toSet()
+        selectedIds.intersect(allIds)
     }
 
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Project History") },
+                title = {
+                    Text(if (validSelected.isNotEmpty()) "${validSelected.size} Selected" else "Project History")
+                },
                 actions = {
+                    if (filtered.isNotEmpty()) {
+                        TextButton(onClick = {
+                            selectedIds = if (validSelected.size == filtered.size) emptySet()
+                            else filtered.map { it.id }.toSet()
+                        }) {
+                            Text(if (validSelected.size == filtered.size) "Unselect" else "Select All")
+                        }
+                    }
                     IconButton(onClick = { menu = true }, enabled = !state.isBusy && state.projects.isNotEmpty()) {
-                        Icon(Icons.Default.MoreVert, "Manage all projects")
+                        Icon(Icons.Default.MoreVert, "More project options")
                     }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        DropdownMenuItem(text = { Text("Clear all chats") }, onClick = {
-                            menu = false; chatOnly = true; pending = state.projects.toList()
+                        DropdownMenuItem(text = { Text("Clear all chat history") }, onClick = {
+                            menu = false; requestCleanup("all", "clear_chats", emptyList(), "Clear All Chat History")
                         })
-                        DropdownMenuItem(text = { Text("Delete all projects", color = MaterialTheme.colorScheme.error) }, onClick = {
-                            menu = false; chatOnly = false; pending = state.projects.toList()
+                        DropdownMenuItem(text = { Text("Delete all failed projects") }, onClick = {
+                            menu = false; requestCleanup("failed", "delete_projects", emptyList(), "Delete All Failed Projects")
+                        })
+                        DropdownMenuItem(text = { Text("Delete all completed projects") }, onClick = {
+                            menu = false; requestCleanup("completed", "delete_projects", emptyList(), "Delete All Completed Projects")
+                        })
+                        DropdownMenuItem(text = { Text("Delete all cancelled projects") }, onClick = {
+                            menu = false; requestCleanup("cancelled", "delete_projects", emptyList(), "Delete All Cancelled Projects")
+                        })
+                        DropdownMenuItem(text = { Text("Clear complete project history", color = MaterialTheme.colorScheme.error) }, onClick = {
+                            menu = false; requestCleanup("all", "delete_projects", emptyList(), "Clear Complete History")
                         })
                     }
                 },
@@ -454,31 +547,80 @@ fun ProjectHistoryScreen(
     ) { padding ->
         Column(modifier = Modifier.fillMaxSize().padding(padding).padding(16.dp)) {
             Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf("all" to "All", "processing" to "Active", "completed" to "Done", "failed" to "Failed", "draft" to "Drafts").forEach { (k, lbl) ->
+                listOf(
+                    "all" to "All (${state.projects.size})",
+                    "processing" to "Active",
+                    "completed" to "Completed",
+                    "failed" to "Failed",
+                    "cancelled" to "Cancelled",
+                    "draft" to "Drafts"
+                ).forEach { (k, lbl) ->
                     FilterChip(selected = filter == k, onClick = { filter = k }, label = { Text(lbl) })
                 }
             }
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(8.dp))
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    enabled = !state.isBusy && validSelected.isNotEmpty(),
+                    onClick = { requestCleanup("selected", "delete_projects", validSelected.toList(), "Delete Selected Projects") }
+                ) { Text("Delete Selected (${validSelected.size})") }
+                OutlinedButton(
+                    enabled = !state.isBusy && state.projects.any { it.status == "failed" },
+                    onClick = { requestCleanup("failed", "delete_projects", emptyList(), "Delete All Failed Projects") }
+                ) { Text("Delete Failed") }
+                OutlinedButton(
+                    enabled = !state.isBusy && state.projects.any { it.status == "completed" },
+                    onClick = { requestCleanup("completed", "delete_projects", emptyList(), "Delete All Completed Projects") }
+                ) { Text("Delete Completed") }
+                OutlinedButton(
+                    enabled = !state.isBusy && state.projects.any { it.status == "cancelled" },
+                    onClick = { requestCleanup("cancelled", "delete_projects", emptyList(), "Delete All Cancelled Projects") }
+                ) { Text("Delete Cancelled") }
+                OutlinedButton(
+                    enabled = !state.isBusy && state.projects.isNotEmpty(),
+                    onClick = { requestCleanup("all", "clear_chats", emptyList(), "Clear All Chat History") }
+                ) { Text("Clear All Chats") }
+                OutlinedButton(
+                    enabled = !state.isBusy && state.projects.isNotEmpty(),
+                    onClick = { requestCleanup("all", "delete_projects", emptyList(), "Clear Complete History") }
+                ) { Text("Clear History", color = MaterialTheme.colorScheme.error) }
+            }
+            Spacer(Modifier.height(10.dp))
             LazyColumn(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 item {
                     if (state.isBusy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     state.errorBanner?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-                    state.statusBanner?.let { Text(it) }
+                    state.statusBanner?.let { Text(it, color = VioletPrimary) }
                     if (filtered.isEmpty() && !state.isBusy) Text("No projects here")
                 }
                 items(filtered, key = { it.id }) { p ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
+                    val checked = p.id in validSelected
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Checkbox(
+                            checked = checked,
+                            onCheckedChange = { isChecked ->
+                                selectedIds = if (isChecked) selectedIds + p.id else selectedIds - p.id
+                            }
+                        )
                         Box(Modifier.weight(1f)) { ProjectRowCard(p) { if (!state.isBusy) onOpenProject(p.id) } }
+                        IconButton(
+                            onClick = { requestCleanup("selected", "clear_chats", listOf(p.id), "Clear Chat for ${p.title}") },
+                            enabled = !state.isBusy
+                        ) { Icon(Icons.Default.Forum, "Clear chat") }
+                        IconButton(
+                            onClick = { requestCleanup("selected", "delete_projects", listOf(p.id), "Delete ${p.title}") },
+                            enabled = !state.isBusy
+                        ) { Icon(Icons.Default.DeleteOutline, "Delete project", tint = MaterialTheme.colorScheme.error) }
                         Box {
                             IconButton(onClick = { projectMenu = p.id }, enabled = !state.isBusy) {
                                 Icon(Icons.Default.MoreVert, "Manage ${p.title}")
                             }
                             DropdownMenu(expanded = projectMenu == p.id, onDismissRequest = { projectMenu = null }) {
                                 DropdownMenuItem(text = { Text("Clear chat history") }, onClick = {
-                                    projectMenu = null; chatOnly = true; pending = listOf(p)
+                                    projectMenu = null; requestCleanup("selected", "clear_chats", listOf(p.id), "Clear Chat for ${p.title}")
                                 })
                                 DropdownMenuItem(text = { Text("Delete project", color = MaterialTheme.colorScheme.error) }, onClick = {
-                                    projectMenu = null; chatOnly = false; pending = listOf(p)
+                                    projectMenu = null; requestCleanup("selected", "delete_projects", listOf(p.id), "Delete ${p.title}")
                                 })
                             }
                         }

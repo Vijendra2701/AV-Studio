@@ -30,7 +30,8 @@ object AppModule {
             "av_studio_local.db"
         ).addMigrations(
             AvStudioDatabase.MIGRATION_1_2,
-            AvStudioDatabase.MIGRATION_2_3
+            AvStudioDatabase.MIGRATION_2_3,
+            AvStudioDatabase.MIGRATION_3_4
         ).build()
     }
 

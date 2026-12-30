@@ -56,6 +56,9 @@ class ChunkedUploadAndRecoveryUnitTest {
         }
         override suspend fun clearProjects() {}
         override suspend fun clearJobs() { jobs.clear() }
+        override suspend fun clearUploadCheckpoints() { checkpoints.clear() }
+        override suspend fun deletePendingUploadsForProject(id: String) { pending.entries.removeIf { it.value.projectId == id } }
+        override suspend fun clearPendingUploads() { pending.clear() }
         override suspend fun upsertPendingUploadJob(job: PendingUploadJobEntity) {
             pending[job.workId] = job
             pendingFlow.value = job

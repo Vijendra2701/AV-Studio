@@ -7,18 +7,31 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: avstudio-ci-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   backend-tests:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Install FFmpeg
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg libgl1 fonts-noto-core fonts-noto-extra
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: "pyproject.toml"
+      - uses: actions/cache@v4
+        with:
+          path: |
+            /var/cache/apt/archives
+            .pytest_cache
+          key: ${{ runner.os }}-pytest-apt-${{ hashFiles('pyproject.toml') }}
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg libgl1 fonts-noto-core fonts-noto-extra
       - name: Install AV Studio dependencies
-        run: pip install --upgrade pip && pip install -e ".[postgres]"
+        run: pip install -e ".[postgres]"
       - name: Run database migration & pytest suite
         run: |
           alembic upgrade head
@@ -28,13 +41,23 @@ jobs:
     needs: backend-tests
     if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: 2
+
+      - name: Check if backend/AI code changed since last commit
+        id: changes
+        run: |
+          if git diff --quiet HEAD~1 HEAD -- backend ai-engine audio-engine video-engine infrastructure/cloud pyproject.toml alembic.ini 2>/dev/null; then
+            echo "backend_changed=false" >> $GITHUB_OUTPUT
+          else
+            echo "backend_changed=true" >> $GITHUB_OUTPUT
+          fi
 
       - name: Deploy to Hugging Face Space (if HF_TOKEN and HF_SPACE_ID secrets are set)
-        if: ${{ secrets.HF_TOKEN != '' && vars.HF_SPACE_ID != '' }}
+        if: ${{ steps.changes.outputs.backend_changed == 'true' && secrets.HF_TOKEN != '' && vars.HF_SPACE_ID != '' }}
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_SPACE_ID: ${{ vars.HF_SPACE_ID }}
