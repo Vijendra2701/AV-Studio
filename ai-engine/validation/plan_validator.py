@@ -5,6 +5,8 @@ from __future__ import annotations
 from av_audio.voice_preservation.guard import enforce_voice_preservation
 from av_backend.schemas.editing_plan import (
     EditingPlanSchema,
+    FreezeFrameOperation,
+    TransitionOperation,
     TimedAudioAdjustmentOperation,
     TimedVideoAdjustmentOperation,
     TransformOperation,
@@ -49,4 +51,20 @@ def validate_editing_plan(
                 if r.end_seconds <= r.start_seconds:
                     errors.append(f"Operation {idx}: stabilize range {r.start_seconds}..{r.end_seconds} is invalid.")
 
+    # Compute from the validated source timeline BEFORE rendering, including
+    # revisions. Never use the output file to set its own acceptance threshold.
+    clips = [op for op in plan.operations if isinstance(op, TrimOperation)]
+    if clips and not errors:
+        transitions = {op.between_clip_index: op for op in plan.operations
+                       if isinstance(op, TransitionOperation) and op.at_seconds is None}
+        duration = 0.0
+        for index, clip in enumerate(clips):
+            span = max(0.2, (clip.end_seconds - clip.start_seconds) / clip.speed)
+            tr = transitions.get(index - 1)
+            if tr:
+                duration -= min(tr.duration_seconds, max(0.05, min(duration, span) * 0.4))
+            duration += span
+        freezes = sorted((op for op in plan.operations if isinstance(op, FreezeFrameOperation)),
+                         key=lambda op: op.at_seconds)
+        plan.expected_duration_seconds = round(duration + sum(op.duration_seconds for op in freezes[:4]), 3)
     return len(errors) == 0, errors, plan

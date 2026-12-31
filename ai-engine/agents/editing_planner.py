@@ -324,6 +324,19 @@ def _select_highlight_clips(
         d = max(1.0, float(first.get("duration_seconds") or 5.0))
         candidates.append((0.5, first["id"], 0.0, d))
 
+    # A highlight target that fits the whole input must not discard short
+    # scenes or introduce crossfade losses between contiguous source frames.
+    if (target_total and video_items and not clip_slot_idx and not image_items
+            and not any((intent.remove_silence, intent.filler_removal_requested,
+                         intent.repeat_removal_requested, intent.remove_first_seconds,
+                         intent.remove_last_seconds))):
+        spans = [(m["id"], float(m.get("duration_seconds") or 0)) for m in video_items]
+        if all(end > 0 for _, end in spans):
+            available = sum(end for _, end in spans)
+            covered = sum(end-start for _, _, start, end in candidates)
+            if available <= target_total * speed + 0.01 or covered < target_total * speed:
+                candidates = [(1.0, sid, 0.0, end) for sid, end in spans]
+
     # Multi-clip deduplication: advance start window cleanly when generating multiple Shorts
     if clip_slot_idx > 0 and len(candidates) > 1:
         shifted = candidates[clip_slot_idx % len(candidates) :] + candidates[: clip_slot_idx % len(candidates)]
@@ -786,7 +799,8 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
             )
         )
 
-    if len(clips) > 1:
+    # Automatic overlapping transitions consume footage from a fixed-length reel.
+    if len(clips) > 1 and (not intent.target_duration_seconds or intent.transition_style):
         for idx in range(len(clips) - 1):
             if idx in seamless_boundaries:
                 continue

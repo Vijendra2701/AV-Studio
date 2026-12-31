@@ -549,18 +549,28 @@ def execute_editing_plan(
         for sp in segment_paths:
             inputs.extend(["-i", str(sp)])
         filter_parts: list[str] = []
-        cur_v = "[0:v]"
+        for n in range(len(segment_paths)):
+            filter_parts.append(f"[{n}:v]setpts=PTS-STARTPTS,fps={target_fps:.4f}[segment{n}]")
+        cur_v = "[segment0]"
         cur_a = "[0:a]"
         accum_dur = segment_durations[0]
+        by_boundary = {tr.between_clip_index: tr for tr in boundary_transitions}
         for i in range(1, len(segment_paths)):
-            tr = boundary_transitions[min(i - 1, len(boundary_transitions) - 1)]
+            tr = by_boundary.get(i - 1)
+            if tr is None:
+                # Speed splits without a transition must not inherit the next fade.
+                filter_parts.append(f"{cur_v}[segment{i}]concat=n=2:v=1:a=0,fps={target_fps:.4f}[v{i}]")
+                filter_parts.append(f"{cur_a}[{i}:a]concat=n=2:v=0:a=1[a{i}]")
+                cur_v, cur_a = f"[v{i}]", f"[a{i}]"
+                accum_dur += segment_durations[i]
+                continue
             tr_name = resolve_xfade_name(tr.style)
             tr_dur = min(tr.duration_seconds, max(0.05, min(accum_dur, segment_durations[i]) * 0.4))
             audio_tr_dur = min(tr_dur + 0.35, min(accum_dur, segment_durations[i]) * 0.45) if tr.style in {"j_cut", "l_cut", "audio_crossfade"} else tr_dur
             offset = max(0.05, accum_dur - tr_dur)
             out_v = f"[v{i}]"
             out_a = f"[a{i}]"
-            filter_parts.append(f"{cur_v}[{i}:v]xfade=transition={tr_name}:duration={tr_dur:.3f}:offset={offset:.3f}{out_v}")
+            filter_parts.append(f"{cur_v}[segment{i}]xfade=transition={tr_name}:duration={tr_dur:.3f}:offset={offset:.3f}{out_v}")
             filter_parts.append(f"{cur_a}[{i}:a]acrossfade=d={audio_tr_dur:.3f}{out_a}")
             cur_v = out_v
             cur_a = out_a

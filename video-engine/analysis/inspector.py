@@ -68,12 +68,15 @@ def probe_media(file_path: Path, ffprobe_bin: str = "ffprobe") -> MediaProbeResu
 
     duration = None
     for cand in (
+        # A longer audio track or muxer padding must not set the picture length.
+        video_stream.get("duration") if video_stream and not video_stream.get("disposition", {}).get("attached_pic") else None,
         fmt.get("duration"),
-        video_stream.get("duration") if video_stream else None,
         audio_stream.get("duration") if audio_stream else None,
     ):
         if cand is not None:
             try:
+                if not 0 < float(cand) < float("inf"):
+                    continue
                 duration = round(float(cand), 3)
                 break
             except (TypeError, ValueError):

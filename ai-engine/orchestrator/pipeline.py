@@ -58,7 +58,7 @@ from av_backend.schemas.editing_plan import (
 from av_backend.services.asset_manager import get_locked_project_asset, lock_project_asset
 from av_backend.services.music_search import SpecificSongUnavailableError
 from av_backend.services.storage_service import StorageService
-from av_video.analysis.inspector import extract_thumbnail
+from av_video.analysis.inspector import extract_thumbnail, probe_media
 from av_video.analysis.video_analyzer import analyze_video_content
 from av_video.rendering.renderer import execute_editing_plan
 from av_video.subtitles.subtitle_builder import SubtitleSegment, SubtitleWord
@@ -177,12 +177,17 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
 
             source_paths[m.id] = (src_path, m.media_type, m.analysis_json)
             owned_durations[m.id] = float(m.duration_seconds or m.analysis_json.get("duration_seconds") or 0.0)
+            # Previously uploaded projects may have cached the container duration.
+            if m.media_type == "video":
+                measured = probe_media(src_path, ffprobe_bin=settings.ffprobe_path).duration_seconds
+                if measured:
+                    owned_durations[m.id] = measured
             media_dicts.append(
                 {
                     "id": m.id,
                     "media_type": m.media_type,
                     "original_filename": m.original_filename,
-                    "duration_seconds": m.duration_seconds,
+                    "duration_seconds": owned_durations[m.id],
                     "width": m.width,
                     "height": m.height,
                     "analysis_json": m.analysis_json,
@@ -372,6 +377,13 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
         ok, val_errors, plan = validate_editing_plan(plan, owned_durations)
         if not ok:
             raise ValueError("Editing plan validation failed: " + "; ".join(val_errors))
+
+        if (plan.target_duration_seconds and plan.expected_duration_seconds
+                and plan.target_duration_seconds > plan.expected_duration_seconds + 0.1):
+            change_summary += (
+                f" Available timeline: {plan.expected_duration_seconds:.2f}s"
+                f" (requested {plan.target_duration_seconds:.2f}s). No footage was duplicated."
+            )
 
         # 4. Acquire & Lock Sound Effects, Comedy SFX, B-Roll Visuals, and Soundtrack
         await _update_job(db, job, "generating_assets", 48.0, "Acquiring verified audio effects & speech-matched visuals")
