@@ -2,6 +2,7 @@ package com.avstudio.app.features.projects
 
 import androidx.compose.foundation.horizontalScroll
 import com.avstudio.app.ALL_30_EDITING_STYLES
+import com.avstudio.app.GAMING_DIRECTOR_STYLES
 import com.avstudio.app.AudioChoice
 import com.avstudio.app.InternetMediaOptions
 import com.avstudio.app.InternetMediaOptionsCard
@@ -56,6 +57,7 @@ fun NewProjectScreen(
     var platform by remember { mutableStateOf("youtube_video") }
     var aspectRatio by remember { mutableStateOf("original") }
     var editingStyle by remember { mutableStateOf("auto_ai_director") }
+    var gamingDirectorStyle by rememberSaveable { mutableStateOf("auto") }
     var generateYoutubePkg by remember { mutableStateOf(false) }
     var showAllStylesDialog by remember { mutableStateOf(false) }
     var selectedBrandId by remember { mutableStateOf<String?>(null) }
@@ -242,12 +244,27 @@ fun NewProjectScreen(
                 TextButton(onClick = { showAllStylesDialog = true }) { Text("All 30 Styles") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
-                ALL_30_EDITING_STYLES.take(9).forEach { (sid, label) ->
+                ALL_30_EDITING_STYLES.take(10).forEach { (sid, label) ->
                     FilterChip(
                         selected = editingStyle == sid,
-                        onClick = { editingStyle = sid },
+                        onClick = {
+                            editingStyle = sid
+                            if (sid == "gaming") generateYoutubePkg = true
+                        },
                         label = { Text(label) }
                     )
+                }
+            }
+            if (editingStyle == "gaming") {
+                Text("AI Gaming Director Mode", style = MaterialTheme.typography.labelLarge)
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState())) {
+                    GAMING_DIRECTOR_STYLES.forEach { (gid, glabel) ->
+                        FilterChip(
+                            selected = gamingDirectorStyle == gid,
+                            onClick = { gamingDirectorStyle = gid },
+                            label = { Text(glabel) }
+                        )
+                    }
                 }
             }
             Row(modifier = Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
@@ -377,6 +394,12 @@ fun NewProjectScreen(
                 onClick = {
                     if (!submitted && !state.isBusy) {
                         submitted = true
+                        val gamingPrefix = if (editingStyle == "gaming" && gamingDirectorStyle != "auto") {
+                            val lbl = GAMING_DIRECTOR_STYLES.firstOrNull { it.first == gamingDirectorStyle }?.second ?: gamingDirectorStyle
+                            "Edit as $lbl gaming video. "
+                        } else if (editingStyle == "gaming") {
+                            "Edit as YouTube gaming video. "
+                        } else ""
                         onLaunchProject(
                             title,
                             platform,
@@ -384,7 +407,7 @@ fun NewProjectScreen(
                             selectedBrandId,
                             pickedItems.toList(),
                             (youtubeId?.let { "AVREF:$it " } ?: "") +
-                                audioInstruction(instruction.ifBlank { if (youtubeId == null) "Create a professional engaging video" else "Apply reference palette" }, choice),
+                                audioInstruction(gamingPrefix + instruction.ifBlank { if (youtubeId == null) "Create a professional engaging video" else "Apply reference palette" }, choice),
                             if (state.recordedVoiceFile != null) "voice" else "text",
                             if (multiClipCount > 1) multiClipCount else null,
                             internetOptions,

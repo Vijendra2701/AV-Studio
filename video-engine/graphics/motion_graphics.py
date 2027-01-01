@@ -41,14 +41,15 @@ def _load_font(size: int, bold: bool = True):
 
 
 def engagement_frames(op, width, height, folder, index, duration):
-    """Render a small transparent 24 fps sequence for just the active interval."""
-    sub = "subscribe" in op.items or not op.items
-    bell = op.graphic_kind == "bell_cta"
-    w = (360 if sub else 8) + (100 if bell else 0)
+    """Render a small transparent 24 fps sequence for just the active interval (Subscribe/Bell/Like + click cursor)."""
+    is_like = op.graphic_kind == "like_comment_share"
+    sub = (not is_like) and ("subscribe" in op.items or not op.items)
+    bell = (not is_like) and op.graphic_kind == "bell_cta"
+    w = 390 if is_like else ((360 if sub else 8) + (100 if bell else 0))
     scale = min(1.8, width / (840 if width < height else 1250), height / 500)
     size = (max(2, round(w*scale/2)*2), max(2, round(132*scale/2)*2))
     count = max(2, math.ceil(duration*24))
-    font = _load_font(33)
+    font = _load_font(33 if not is_like else 28)
     def ease(x):
         u = min(1, max(0,x))
         return u*u*(3-2*u)
@@ -57,7 +58,15 @@ def engagement_frames(op, width, height, folder, index, duration):
         layer = Image.new("RGBA", (w,132))
         d = ImageDraw.Draw(layer)
         hit = t >= .4
-        if sub:
+        if is_like:
+            d.rounded_rectangle((8,24,382,114),44,fill="#100D2480")
+            d.rounded_rectangle((8,18,382,108),44,fill="#1E1B38" if not hit else "#1E293B",
+                                outline="#38BDF8" if hit else "#A78BFA",width=3)
+            like_bg = "#2563EB" if hit else "#312E81"
+            d.rounded_rectangle((18,28,150,98),34,fill=like_bg)
+            d.text((84,63),"LIKED ✓" if hit else "👍 LIKE",font=_load_font(22),anchor="mm",fill="white")
+            d.text((264,63),"COMMENT • SHARE",font=_load_font(20),anchor="mm",fill="#E4E4E7")
+        elif sub:
             d.rounded_rectangle((9,27,349,117),44,fill="#100D2466")
             d.rounded_rectangle((9,20,349,110),44,fill="#18162D" if hit else "#E4254C",
                                 outline="#B6FFE8" if hit else "#FF8897",width=3)
@@ -81,7 +90,8 @@ def engagement_frames(op, width, height, folder, index, duration):
                     pen.arc((19,17,87,85),a,a+72,gold,4)
             layer.alpha_composite(icon.rotate(32*math.sin(48*ring)*math.exp(-5*ring),
                                    resample=Image.Resampling.BICUBIC),(w-107,12))
-        x = int((290 if sub else 50)+36*(1-ease((t-.14)/.26)))
+        cursor_target = 96 if is_like else (290 if sub else 50)
+        x = int(cursor_target+36*(1-ease((t-.14)/.26)))
         y = int(79+68*(1-ease((t-.14)/.26)+ease((t-.45)/.18)))
         if .4 <= t < .61:
             r = int(9+49*ease((t-.4)/.21))
@@ -118,6 +128,46 @@ def render_motion_graphic_png(
 
     kind = op.graphic_kind
     margin = max(20, int(base_dim * 0.04))
+
+    if kind == "gaming_outro":
+        w, h = frame_w, frame_h
+        img = Image.new("RGBA", (w, h), (6, 8, 18, 210))
+        d = ImageDraw.Draw(img)
+        d.rectangle([(0, 0), (w, 8)], fill=accent)
+        d.rectangle([(0, h - 8), (w, h)], fill=accent)
+        f_big = _load_font(max(30, int(base_dim * 0.058)), bold=True)
+        d.text((w // 2, int(h * 0.14)), (op.title or "GG • THANKS FOR WATCHING")[:38], font=f_big, anchor="mm", fill=(255, 255, 255, 255))
+        d.text((w // 2, int(h * 0.22)), (op.subtitle or "SUBSCRIBE & TURN ON BELL")[:46], font=f_sub, anchor="mm", fill=(226, 232, 240, 255))
+        slot_w, slot_h = int(w * 0.31), int(h * 0.34)
+        slot_y = int(h * 0.36)
+        for sx, label in ((int(w * 0.07), "UP NEXT VIDEO"), (int(w * 0.62), "BEST PLAYLIST")):
+            d.rounded_rectangle([(sx, slot_y), (sx + slot_w, slot_y + slot_h)], radius=18, fill=(18, 20, 36, 175), outline=accent, width=4)
+            d.text((sx + slot_w // 2, slot_y + slot_h // 2), label, font=f_sub, anchor="mm", fill=(203, 213, 225, 220))
+        sub_r = min(int(w * 0.085), int(h * 0.14))
+        d.ellipse([(w // 2 - sub_r, int(h * 0.53) - sub_r), (w // 2 + sub_r, int(h * 0.53) + sub_r)], fill=accent, outline=(255, 255, 255, 255), width=4)
+        d.text((w // 2, int(h * 0.53)), "SUB", font=f_title, anchor="mm", fill=(255, 255, 255, 255))
+        d.text((w // 2, int(h * 0.84)), "LIKE • COMMENT • SHARE", font=f_sub, anchor="mm", fill=(250, 204, 21, 255))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(out_path, format="PNG")
+        return out_path, "0", "0"
+
+    if kind in {"gaming_intro", "kill_counter", "achievement_badge", "stats_highlight", "engagement_question"}:
+        w = min(frame_w - 40, max(280, int(frame_w * (0.42 if kind in {"kill_counter", "stats_highlight"} else 0.52))))
+        h = max(84, int(title_sz * 2.5))
+        img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        bg = (10, 12, 24, 228) if kind != "achievement_badge" else (12, 28, 22, 232)
+        d.rounded_rectangle([(0, 4), (w - 1, h - 1)], radius=18, fill=bg, outline=accent, width=4)
+        d.rounded_rectangle([(0, 4), (14, h - 1)], radius=6, fill=accent)
+        title_col = (250, 204, 21, 255) if kind == "kill_counter" else ((74, 222, 128, 255) if kind == "achievement_badge" else (255, 255, 255, 255))
+        d.text((28, int(h * 0.19)), (op.title or kind.upper())[:28], font=f_title, fill=title_col)
+        if op.subtitle:
+            d.text((28, int(h * 0.58)), op.subtitle[:34], font=_load_font(max(15, sub_sz - 2), False), fill=(212, 212, 228, 255))
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        img.save(out_path, format="PNG")
+        x_m = {"top_left": f"{margin}", "bottom_left": f"{margin}", "top_right": f"W-w-{margin}", "bottom_right": f"W-w-{margin}"}.get(op.position, "(W-w)/2")
+        y_m = {"top_left": f"{margin}", "top_right": f"{margin}", "top_center": f"{margin}", "center": "(H-h)/2", "bottom_right": f"H-h-{margin}", "bottom_left": f"H-h-{margin}"}.get(op.position, f"{margin}")
+        return out_path, x_m, y_m
 
     if kind == "end_screen":
         w, h = int(frame_w * 0.88), int(frame_h * 0.44)
@@ -283,13 +333,70 @@ def create_thumbnail_variations(
     headline: str,
     subtitle: str = "",
     accent_hex: str = "#7C3AED",
+    gaming_mode: bool = False,
 ) -> list[dict[str, Any]]:
-    """Generate 3 distinct real thumbnail styles (Professional YouTube, Minimal, Cinematic) from the best frame."""
+    """Generate 3 distinct real thumbnail styles (Professional YouTube/Gaming, Minimal, Cinematic) from the best frame."""
     out_dir.mkdir(parents=True, exist_ok=True)
     accent = _hex_rgba(accent_hex, 255)
     txt = (headline or "HIGHLIGHTS")[:34].upper()
     sub = (subtitle or "")[:40]
     variants: list[dict[str, Any]] = []
+
+    if gaming_mode:
+        with Image.open(base_frame_jpg).convert("RGBA") as base:
+            popped = ImageEnhance.Color(ImageEnhance.Contrast(base).enhance(1.26)).enhance(1.32)
+            popped = ImageEnhance.Sharpness(popped).enhance(1.25)
+            w, h = popped.size
+            ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            d = ImageDraw.Draw(ov)
+            d.rectangle([(0, int(h * 0.58)), (w, h)], fill=(8, 10, 22, 185))
+            d.rectangle([(0, 0), (w - 1, h - 1)], outline=accent, width=max(8, int(min(w, h) * 0.016)))
+            if sub:
+                pf = _load_font(max(20, int(min(w, h) * 0.048)), True)
+                pw = int(d.textlength(sub[:24], font=pf)) + 34
+                d.rounded_rectangle([(int(w * 0.04), int(h * 0.05)), (int(w * 0.04) + pw, int(h * 0.05) + pf.size + 18)], radius=12, fill=accent)
+                d.text((int(w * 0.04) + 17, int(h * 0.05) + 8), sub[:24], font=pf, fill=(255, 255, 255, 255))
+            fsz = max(36, int(min(w, h) * 0.105))
+            f_bold = _load_font(fsz, True)
+            tx, ty = int(w * 0.05), int(h * 0.65)
+            for ox, oy in ((-3, -3), (3, -3), (-3, 3), (3, 3), (0, 4)):
+                d.text((tx + ox, ty + oy), txt[:22], font=f_bold, fill=(0, 0, 0, 255))
+            d.text((tx, ty), txt[:22], font=f_bold, fill=(250, 204, 21, 255))
+            p1 = out_dir / "thumb_gaming_bold.jpg"
+            Image.alpha_composite(popped, ov).convert("RGB").save(p1, format="JPEG", quality=93)
+            variants.append({"style": "gaming_bold", "label": "Gaming Bold Impact", "path": p1})
+
+        with Image.open(base_frame_jpg).convert("RGBA") as base:
+            graded = ImageEnhance.Contrast(base).enhance(1.14)
+            w, h = graded.size
+            ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            d = ImageDraw.Draw(ov)
+            pad = int(w * 0.05)
+            box_top = int(h * 0.68)
+            d.rounded_rectangle([(pad, box_top), (min(w - pad, pad + int(w * 0.68)), h - int(h * 0.06))], radius=18, fill=(10, 14, 28, 205), outline=(34, 211, 238, 255), width=4)
+            fsz = max(26, int(min(w, h) * 0.072))
+            d.text((pad + 22, box_top + 14), txt[:22], font=_load_font(fsz, True), fill=(255, 255, 255, 255))
+            if sub:
+                d.text((pad + 22, box_top + fsz + 22), sub[:32], font=_load_font(max(16, int(fsz * 0.52)), False), fill=(34, 211, 238, 255))
+            p2 = out_dir / "thumb_gaming_minimal.jpg"
+            Image.alpha_composite(graded, ov).convert("RGB").save(p2, format="JPEG", quality=93)
+            variants.append({"style": "gaming_minimal", "label": "Gaming Action Clean", "path": p2})
+
+        with Image.open(base_frame_jpg).convert("RGBA") as base:
+            graded = ImageEnhance.Color(ImageEnhance.Contrast(base).enhance(1.24)).enhance(1.18)
+            w, h = graded.size
+            ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+            d = ImageDraw.Draw(ov)
+            bh = int(h * 0.10)
+            d.rectangle([(0, 0), (w, bh)], fill=(8, 10, 18, 235))
+            d.rectangle([(0, h - bh - int(h * 0.14)), (w, h)], fill=(8, 10, 18, 225))
+            fsz = max(30, int(min(w, h) * 0.082))
+            fc = _load_font(fsz, True)
+            d.text((w // 2, h - bh - int(h * 0.07)), txt[:24], font=fc, anchor="mm", fill=(56, 189, 248, 255))
+            p3 = out_dir / "thumb_gaming_cinematic.jpg"
+            Image.alpha_composite(graded, ov).convert("RGB").save(p3, format="JPEG", quality=93)
+            variants.append({"style": "gaming_cinematic", "label": "Gaming Cinematic Glow", "path": p3})
+        return variants
 
     # 1. Professional YouTube Thumbnail (bold contrast, brand bar, readable bottom banner)
     pro_path = create_branded_thumbnail(base_frame_jpg, out_dir / "thumb_pro_youtube.jpg", headline, accent_hex)

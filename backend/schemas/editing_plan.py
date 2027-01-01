@@ -245,6 +245,7 @@ class GenerateSubtitlesOperation(BaseModel):
         "clean_modern",
         "karaoke_highlight",
         "word_pop",
+        "gaming_neon",
         "minimal_cinema",
         "brand",
         "documentary",
@@ -303,6 +304,11 @@ class BackgroundMusicOperation(BaseModel):
         "happy",
         "motivational",
         "comedy",
+        "suspense",
+        "horror",
+        "action",
+        "victory",
+        "gaming",
     ] = "cinematic"
     volume: float = Field(default=0.18, ge=0.0, le=1.0)
     duck_under_speech: bool = True
@@ -338,7 +344,7 @@ class BrollOverlayOperation(BaseModel):
 
 class MemeEffectOperation(BaseModel):
     type: Literal["add_meme_effect"] = "add_meme_effect"
-    effect_type: Literal["reaction_sticker", "zoom_punch", "camera_shake", "dramatic_bw", "freeze_reaction"] = "reaction_sticker"
+    effect_type: Literal["reaction_sticker", "zoom_punch", "camera_shake", "dramatic_bw", "freeze_reaction", "headshot_flash", "glitch_pulse"] = "reaction_sticker"
     caption: str = Field(default="", max_length=100)
     sfx_query: str = Field(default="cartoon boing pop", max_length=100)
     at_seconds: float = Field(default=1.0, ge=0.0)
@@ -370,6 +376,12 @@ class MotionGraphicOperation(BaseModel):
         "infographic_chart",
         "social_handle",
         "location_date_badge",
+        "gaming_intro",
+        "gaming_outro",
+        "kill_counter",
+        "achievement_badge",
+        "stats_highlight",
+        "engagement_question",
     ] = "animated_title"
     title: str = Field(default="", max_length=160)
     subtitle: str = Field(default="", max_length=200)
@@ -505,6 +517,8 @@ class EditingPlanSchema(BaseModel):
     auto_select_media: bool = True
     auto_sync_media: bool = True
     youtube_mode: bool = False
+    gaming_mode: bool = False
+    gaming_profile: dict[str, Any] = Field(default_factory=dict)
     filler_removal_enabled: bool = False
     retention_applied: bool = False
     chapters: list[dict[str, Any]] = Field(default_factory=list)

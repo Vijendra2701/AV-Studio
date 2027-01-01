@@ -74,6 +74,25 @@ def synthesize_sfx_or_ambience_wav(
         mod = 0.65 + 0.35 * np.sin(2.0 * np.pi * 7.5 * t)
         kernel = np.ones(6, dtype=np.float32) / 6.0
         sig = np.convolve(noise, kernel, mode="same") * mod
+    elif "headshot" in low:
+        snap = rng.normal(0.0, 0.8, size=n).astype(np.float32) * np.exp(-26.0 * t)
+        ding = (np.sin(2.0 * np.pi * 1568.0 * t) + 0.55 * np.sin(2.0 * np.pi * 2349.3 * t)) * np.exp(-9.0 * t) * 0.65
+        sig = snap * 0.7 + ding
+    elif "kill" in low or "achievement" in low or "victory" in low or "level" in low:
+        s1 = np.sin(2.0 * np.pi * 523.25 * t) * np.exp(-5.0 * t)
+        s2 = np.where(t >= 0.11, np.sin(2.0 * np.pi * 659.25 * (t - 0.11)) * np.exp(-5.0 * np.maximum(0.0, t - 0.11)), 0.0)
+        s3 = np.where(t >= 0.22, np.sin(2.0 * np.pi * 783.99 * (t - 0.22)) * np.exp(-3.8 * np.maximum(0.0, t - 0.22)), 0.0)
+        sig = (s1 + s2 + s3) * 0.52
+    elif "glitch" in low:
+        step_freq = np.where((np.floor(t * 28.0) % 2) == 0, 920.0, 240.0)
+        phase = 2.0 * np.pi * np.cumsum(step_freq) / sample_rate
+        sig = (np.sign(np.sin(phase)) * 0.35 + rng.normal(0.0, 0.25, size=n).astype(np.float32)) * np.exp(-3.5 * t)
+    elif "jumpscare" in low or "horror sting" in low:
+        f_a = 180.0 + 700.0 * np.exp(-2.8 * t)
+        sig = (np.sin(2.0 * np.pi * np.cumsum(f_a) / sample_rate) * 0.6 + np.sin(2.0 * np.pi * 207.65 * t) * 0.5) * np.exp(-2.2 * t)
+    elif "airhorn" in low or "hype horn" in low:
+        saw = (np.sin(2.0 * np.pi * 440.0 * t) + 0.5 * np.sin(2.0 * np.pi * 880.0 * t) + 0.33 * np.sin(2.0 * np.pi * 1320.0 * t))
+        sig = saw * np.exp(-2.4 * t) * 0.45
     elif "boing" in low or "spring" in low or "cartoon" in low:
         freq = 280.0 + 180.0 * np.sin(2.0 * np.pi * 9.0 * t) * np.exp(-2.5 * t)
         phase = 2.0 * np.pi * np.cumsum(freq) / sample_rate

@@ -228,4 +228,21 @@ class VariantAndModelUnitTest {
         assertEquals(official, TokenStore.normalizeBaseUrl("https://kumawatvijay901--av-studio-api.us-east.modal.run/api/v1/", official))
         assertEquals("http://192.168.1.25:8000/", TokenStore.normalizeBaseUrl("http://192.168.1.25:8000", official))
     }
+
+    @Test
+    fun `gaming director styles expose auto plus all ten specialized modes`() {
+        assertEquals(11, GAMING_DIRECTOR_STYLES.size)
+        val ids = GAMING_DIRECTOR_STYLES.map { it.first }.toSet()
+        assertTrue(ids.contains("auto"))
+        assertTrue(ids.contains("professional_gameplay"))
+        assertTrue(ids.contains("funny_gaming"))
+        assertTrue(ids.contains("cinematic_gaming"))
+        assertTrue(ids.contains("competitive_gaming"))
+        assertTrue(ids.contains("gaming_highlights"))
+        assertTrue(ids.contains("horror_gaming"))
+        assertTrue(ids.contains("gaming_walkthrough"))
+        assertTrue(ids.contains("gaming_montage"))
+        assertTrue(ids.contains("story_based_gaming"))
+        assertTrue(ids.contains("gaming_commentary"))
+    }
 }

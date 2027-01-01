@@ -86,6 +86,20 @@ val ALL_30_EDITING_STYLES: List<Pair<String, String>> = listOf(
     "minimal_professional" to "Minimal Professional"
 )
 
+val GAMING_DIRECTOR_STYLES: List<Pair<String, String>> = listOf(
+    "auto" to "Auto Detect",
+    "professional_gameplay" to "Professional Gameplay",
+    "funny_gaming" to "Funny Gaming",
+    "cinematic_gaming" to "Cinematic Gaming",
+    "competitive_gaming" to "Competitive Gaming",
+    "gaming_highlights" to "Gaming Highlights",
+    "horror_gaming" to "Horror Gaming",
+    "gaming_walkthrough" to "Gaming Walkthrough",
+    "gaming_montage" to "Gaming Montage",
+    "story_based_gaming" to "Story-Based Gaming",
+    "gaming_commentary" to "Gaming Commentary"
+)
+
 fun audioInstruction(text: String, choice: String): String =
     if (choice.isBlank()) text.trim()
     else text.trim().take(3400) + "\nAudio choice: " + choice

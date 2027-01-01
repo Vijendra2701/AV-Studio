@@ -1175,6 +1175,7 @@ async def get_youtube_assistant_package(
                 brand_profile=brand_dict,
                 media_analyses=[m.analysis_json for m in media_rows if m.analysis_json],
                 ffmpeg_bin=settings.ffmpeg_path,
+                gaming_profile=(plan_row.plan_json or {}).get("gaming_profile") if plan_row else None,
             )
             yt_thumb_key = ver.preview_thumbnail_key
             cand_thumb = yt_data.get("thumbnail_path")

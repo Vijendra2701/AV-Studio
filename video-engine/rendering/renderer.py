@@ -870,6 +870,19 @@ def execute_editing_plan(
             filter_parts.append(f"[vb_{mi}]hue=s=0,eq=contrast=1.24[vbw_{mi}]")
             filter_parts.append(f"[vm_{mi}][vbw_{mi}]overlay=0:0:enable='between(t,{st:.2f},{en:.2f})'[v_meme_{mi}]")
             cur_v = f"[v_meme_{mi}]"
+        elif mop.effect_type == "headshot_flash":
+            filter_parts.append(f"{cur_v}split=2[vm_{mi}][vf_{mi}]")
+            filter_parts.append(
+                f"[vf_{mi}]eq=brightness=0.22:contrast=1.22:saturation=1.28,"
+                f"crop=iw*0.92:ih*0.92:'(iw-ow)/2+8*sin(t*48)':'(ih-oh)/2+8*cos(t*52)',scale={target_w}:{target_h}:flags=lanczos[vfout_{mi}]"
+            )
+            filter_parts.append(f"[vm_{mi}][vfout_{mi}]overlay=0:0:enable='between(t,{st:.2f},{en:.2f})'[v_meme_{mi}]")
+            cur_v = f"[v_meme_{mi}]"
+        elif mop.effect_type == "glitch_pulse":
+            filter_parts.append(f"{cur_v}split=2[vm_{mi}][vg_{mi}]")
+            filter_parts.append(f"[vg_{mi}]rgbashift=rh=9:bh=-9:rv=2:bv=-2,eq=saturation=1.22:contrast=1.12[vgout_{mi}]")
+            filter_parts.append(f"[vm_{mi}][vgout_{mi}]overlay=0:0:enable='between(t,{st:.2f},{en:.2f})'[v_meme_{mi}]")
+            cur_v = f"[v_meme_{mi}]"
 
     # Optional Camera Motion & Dynamic Retention Zooms (punch-in, cursor zoom, handheld)
     for ci, cop in enumerate(cam_ops[:6]):
@@ -940,7 +953,7 @@ def execute_editing_plan(
             )
             cur_v = f"[v_mg_{gi}]"
             continue
-        if mop.graphic_kind in {"subscribe_cta", "bell_cta"}:
+        if mop.graphic_kind in {"subscribe_cta", "bell_cta", "like_comment_share"}:
             engagement_frames(mop, target_w, target_h, work_dir, gi, en-st)
             inputs.extend(["-framerate", "24", "-i", f"cta{gi}_%03d.png"])
             filter_parts.append(f"[{next_idx}:v]setpts=PTS-STARTPTS+{st:.4f}/TB[cta{gi}]")

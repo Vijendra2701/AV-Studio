@@ -179,7 +179,7 @@ def write_ass(
     scaled_font = max(24, int(font_size * (min(play_res_x, play_res_y) / 1080.0)))
     if style_name == "minimal_cinema":
         scaled_font = max(20, int(scaled_font * 0.85))
-    elif style_name == "youtube_shorts":
+    elif style_name in {"youtube_shorts", "gaming_neon"}:
         scaled_font = max(28, int(scaled_font * 1.12))
 
     primary_ass = _hex_to_ass_bgr(primary_color, "00")
@@ -187,8 +187,11 @@ def write_ass(
     outline_ass = _hex_to_ass_bgr(outline_color, "00")
     back_ass = "&H8009090B"
     border_style = 3 if style_name in {"clean_modern", "brand", "documentary"} else 1
+    outline_px = 5 if style_name == "gaming_neon" else 3
+    shadow_px = 2 if style_name == "gaming_neon" else 1
     hl_tag = secondary_ass if secondary_ass.startswith("&H") else "&H0015CCFA"
     kw_set = {k.lower() for k in (important_keywords or [])}
+    gaming_hype = {"headshot", "kill", "clutch", "ace", "booyah", "win", "victory", "op", "bhai", "arey", "arre", "gaya", "khatam", "noob", "pro", "wtf", "lol"}
 
     header = f"""[Script Info]
 ScriptType: v4.00+
@@ -199,7 +202,7 @@ WrapStyle: 2
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Default,{font_family},{scaled_font},{primary_ass},{secondary_ass},{outline_ass},{back_ass},-1,0,0,0,100,100,0,0,{border_style},3,1,{alignment},60,60,{margin_v},1
+Style: Default,{font_family},{scaled_font},{primary_ass},{secondary_ass},{outline_ass},{back_ass},-1,0,0,0,100,100,0,0,{border_style},{outline_px},{shadow_px},{alignment},60,60,{margin_v},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -210,20 +213,24 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
         end_tc = _fmt_ass_time(seg.end)
         prefix = f"[{seg.speaker}] " if (include_speaker_labels and seg.speaker) else ""
         text_clean = (prefix + seg.text.strip()).replace("\n", "\\N")
-        if style_name in {"karaoke_highlight", "word_pop", "youtube_shorts"} and seg.words:
+        if style_name in {"karaoke_highlight", "word_pop", "youtube_shorts", "gaming_neon"} and seg.words:
             parts: list[str] = []
             for w in seg.words:
                 dur_cs = max(5, int(round((w.end - w.start) * 100)))
                 word_safe = w.word.replace("{", "").replace("}", "")
-                parts.append(f"{{\\kf{dur_cs}}}{word_safe}")
+                if style_name == "gaming_neon" and word_safe.strip(".,!?।").lower() in (kw_set | gaming_hype):
+                    parts.append(f"{{\\kf{dur_cs}\\c{hl_tag}}}{word_safe.upper()}{{\\c{primary_ass}}}")
+                else:
+                    parts.append(f"{{\\kf{dur_cs}}}{word_safe}")
             line_text = prefix + " ".join(parts)
-        elif kw_set or style_name == "youtube_shorts":
+        elif kw_set or style_name in {"youtube_shorts", "gaming_neon"}:
             tokens = text_clean.split(" ")
             styled = []
             for tok in tokens:
                 bare = tok.strip(".,!?।").lower()
-                if bare in kw_set or (style_name == "youtube_shorts" and len(bare) >= 6):
-                    styled.append(f"{{\\c{hl_tag}}}{tok}{{\\c{primary_ass}}}")
+                if bare in kw_set or (style_name == "gaming_neon" and bare in gaming_hype) or (style_name == "youtube_shorts" and len(bare) >= 6):
+                    disp = tok.upper() if style_name == "gaming_neon" else tok
+                    styled.append(f"{{\\c{hl_tag}}}{disp}{{\\c{primary_ass}}}")
                 else:
                     styled.append(tok)
             line_text = " ".join(styled)

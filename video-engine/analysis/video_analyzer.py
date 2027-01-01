@@ -331,19 +331,25 @@ def _analyze_with_ffmpeg_numpy(
     seen_sigs: list[tuple[int, float, str]] = []
     all_colors: list[str] = []
     g_bright, g_sharp, g_std, g_noise, g_over, g_under, g_rgb = [], [], [], [], [], [], []
+    motion_spikes: list[float] = []
+    flash_timestamps: list[float] = []
+    red_alert_timestamps: list[float] = []
+    prev_global_bright: float | None = None
+    hud_bottom_busy: list[float] = []
+    hud_top_busy: list[float] = []
 
     for idx, (start_s, end_s) in enumerate(scene_ranges):
         dur = max(0.1, round(end_s - start_s, 3))
-        frames_in_scene = [rgb for t, rgb in sampled if start_s <= t <= end_s]
-        if not frames_in_scene and sampled:
-            frames_in_scene = [sampled[min(len(sampled) - 1, idx)][1]]
+        timed_frames = [(t, rgb) for t, rgb in sampled if start_s <= t <= end_s]
+        if not timed_frames and sampled:
+            timed_frames = [sampled[min(len(sampled) - 1, idx)]]
 
         bright_vals, sharp_vals, motion_vals, std_vals = [], [], [], []
         prev_gray = None
         rep_hash = None
         scene_colors: list[str] = []
 
-        for rgb in frames_in_scene:
+        for ft, rgb in timed_frames:
             gray = (0.299 * rgb[:, :, 0] + 0.587 * rgb[:, :, 1] + 0.114 * rgb[:, :, 2]).astype(np.uint8)
             bm = float(np.mean(gray))
             shv = _laplacian_variance(gray)
@@ -357,9 +363,22 @@ def _analyze_with_ffmpeg_numpy(
             g_noise.append(_estimate_noise_mad(gray))
             g_over.append(float(np.mean(gray > 242)))
             g_under.append(float(np.mean(gray < 28)))
-            g_rgb.append((float(np.mean(rgb[:, :, 0])), float(np.mean(rgb[:, :, 1])), float(np.mean(rgb[:, :, 2]))))
+            rm, gm, bmc = float(np.mean(rgb[:, :, 0])), float(np.mean(rgb[:, :, 1])), float(np.mean(rgb[:, :, 2]))
+            g_rgb.append((rm, gm, bmc))
+            if prev_global_bright is not None and (bm - prev_global_bright) > 42.0 and bm > 135.0:
+                flash_timestamps.append(round(float(ft), 2))
+            prev_global_bright = bm
+            if rm > max(120.0, gm * 1.45) and rm > bmc * 1.45:
+                red_alert_timestamps.append(round(float(ft), 2))
+            gh = gray.shape[0]
+            if gh >= 20:
+                hud_top_busy.append(float(np.std(gray[: max(4, gh // 6), :])))
+                hud_bottom_busy.append(float(np.std(gray[gh - max(4, gh // 6) :, :])))
             if prev_gray is not None:
-                motion_vals.append(float(np.mean(np.abs(gray.astype(np.float32) - prev_gray.astype(np.float32)))))
+                mdiff = float(np.mean(np.abs(gray.astype(np.float32) - prev_gray.astype(np.float32))))
+                motion_vals.append(mdiff)
+                if mdiff > 32.0:
+                    motion_spikes.append(round(float(ft), 2))
             prev_gray = gray
             if rep_hash is None:
                 rep_hash = _dhash(gray)
@@ -435,6 +454,13 @@ def _analyze_with_ffmpeg_numpy(
         "smile_timestamps": [],
         "color_palette": list(dict.fromkeys(all_colors))[:6],
         "quality_profile": q_prof,
+        "gaming_telemetry": {
+            "motion_spikes": sorted(set(motion_spikes))[:12],
+            "flash_timestamps": sorted(set(flash_timestamps))[:10],
+            "red_alert_timestamps": sorted(set(red_alert_timestamps))[:10],
+            "dark_ratio": round(sum(1 for b in g_bright if b < 55.0) / max(1, len(g_bright)), 2),
+            "hud_safe_zone": "top" if (hud_bottom_busy and hud_top_busy and float(np.mean(hud_bottom_busy)) > float(np.mean(hud_top_busy)) * 1.35) else "bottom",
+        },
         "quality_flags": {
             "has_dark_scenes": any(s.is_dark for s in scenes_out),
             "has_blurry_scenes": any(s.is_blurry for s in scenes_out),
@@ -486,6 +512,12 @@ def _analyze_with_cv2(
     face_y_positions: list[float] = []
     smile_timestamps: list[float] = []
     g_bright, g_sharp, g_std, g_noise, g_over, g_under, g_rgb = [], [], [], [], [], [], []
+    motion_spikes: list[float] = []
+    flash_timestamps: list[float] = []
+    red_alert_timestamps: list[float] = []
+    prev_global_bright: float | None = None
+    hud_bottom_busy: list[float] = []
+    hud_top_busy: list[float] = []
 
     try:
         for idx, (start_s, end_s) in enumerate(scene_ranges):
@@ -522,9 +554,22 @@ def _analyze_with_cv2(
                 g_noise.append(_estimate_noise_mad(gray))
                 g_over.append(float(np.mean(gray > 242)))
                 g_under.append(float(np.mean(gray < 28)))
-                g_rgb.append((float(np.mean(frame[:, :, 2])), float(np.mean(frame[:, :, 1])), float(np.mean(frame[:, :, 0]))))
+                rm, gm, bmc = float(np.mean(frame[:, :, 2])), float(np.mean(frame[:, :, 1])), float(np.mean(frame[:, :, 0]))
+                g_rgb.append((rm, gm, bmc))
+                if prev_global_bright is not None and (bm - prev_global_bright) > 42.0 and bm > 135.0:
+                    flash_timestamps.append(round(float(t), 2))
+                prev_global_bright = bm
+                if rm > max(120.0, gm * 1.45) and rm > bmc * 1.45:
+                    red_alert_timestamps.append(round(float(t), 2))
+                gh_t = gray.shape[0]
+                if gh_t >= 20:
+                    hud_top_busy.append(float(np.std(gray[: max(4, gh_t // 6), :])))
+                    hud_bottom_busy.append(float(np.std(gray[gh_t - max(4, gh_t // 6) :, :])))
                 if prev_gray is not None:
-                    motion_vals.append(float(np.mean(cv2.absdiff(gray, prev_gray))))
+                    mdiff = float(np.mean(cv2.absdiff(gray, prev_gray)))
+                    motion_vals.append(mdiff)
+                    if mdiff > 32.0:
+                        motion_spikes.append(round(float(t), 2))
                 prev_gray = gray
                 if rep_hash is None:
                     rep_hash = _dhash(gray)
@@ -640,6 +685,13 @@ def _analyze_with_cv2(
         "smile_timestamps": sorted(set(smile_timestamps))[:20],
         "color_palette": list(dict.fromkeys(all_colors))[:6],
         "quality_profile": q_prof,
+        "gaming_telemetry": {
+            "motion_spikes": sorted(set(motion_spikes))[:12],
+            "flash_timestamps": sorted(set(flash_timestamps))[:10],
+            "red_alert_timestamps": sorted(set(red_alert_timestamps))[:10],
+            "dark_ratio": round(sum(1 for b in g_bright if b < 55.0) / max(1, len(g_bright)), 2),
+            "hud_safe_zone": "top" if (hud_bottom_busy and hud_top_busy and float(np.mean(hud_bottom_busy)) > float(np.mean(hud_top_busy)) * 1.35) else "bottom",
+        },
         "quality_flags": {
             "has_dark_scenes": any(s.is_dark for s in scenes_out),
             "has_blurry_scenes": any(s.is_blurry for s in scenes_out),

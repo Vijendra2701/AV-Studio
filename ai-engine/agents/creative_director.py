@@ -82,6 +82,8 @@ class CreativeDirection:
     white_balance_bs: float = 0.0
     face_clarity: float = 0.0
     sharpen_amount: float = 0.0
+    gaming_mode: bool = False
+    gaming_style: str | None = None
 
 
 def direct_creative_plan(
@@ -148,12 +150,39 @@ def direct_creative_plan(
     if worst_shake is None and has_shaky:
         worst_shake = {"is_shaky": True, "recommended_level": "medium", "shake_score": 0.35}
     stab_mode = getattr(intent, "stabilization_mode", "auto")
-    stab_strength = resolve_effective_stabilization_level(
-        stab_mode,
-        worst_shake,
-        explicit_requested=intent.stabilize,
+    from av_ai.agents.gaming_director import classify_game_and_category, detect_is_gaming_context, resolve_gaming_style
+
+    is_gaming = bool(getattr(intent, "gaming_mode", False)) or detect_is_gaming_context(
+        intent.raw_instruction, style_profile.style_id, media_analyses
     )
-    should_stabilize = stab_strength != "none"
+    resolved_gaming_prof = None
+    if is_gaming:
+        g_info = classify_game_and_category(intent.raw_instruction, media_analyses)
+        resolved_gaming_prof = resolve_gaming_style(
+            getattr(intent, "gaming_style", None), intent.raw_instruction, g_info, media_analyses
+        )
+        if not intent.color_preset and not ref.get("recommended_color_preset"):
+            color_preset = resolved_gaming_prof.color_preset
+        if not intent.transition_style and not ref.get("recommended_transition_style"):
+            transition_style = resolved_gaming_prof.transition_style
+            transition_duration = resolved_gaming_prof.transition_duration
+        if not intent.music_mood and not ref.get("recommended_music_mood"):
+            music_mood = resolved_gaming_prof.music_mood
+        if not intent.aspect_ratio and not getattr(intent, "aspect_ratio_explicitly_requested", False):
+            aspect_ratio = "original"
+        elif intent.aspect_ratio == "16:9":
+            aspect_ratio = "16:9"
+
+    if is_gaming and stab_mode == "auto" and not intent.stabilize:
+        stab_strength = "none"
+        should_stabilize = False
+    else:
+        stab_strength = resolve_effective_stabilization_level(
+            stab_mode,
+            worst_shake,
+            explicit_requested=intent.stabilize,
+        )
+        should_stabilize = stab_strength != "none"
 
     # Intelligent Video Quality Analysis (skip aggressive filters on clean high-quality sources)
     qual_mode = getattr(intent, "quality_enhancement_mode", "auto")
@@ -204,10 +233,14 @@ def direct_creative_plan(
         face_clarity = 0.28 if (has_faces and (deblur or denoise_video or low_light_boost)) else 0.0
 
     target_shot_dur = float(ref.get("avg_shot_duration_seconds") or style_profile.target_shot_duration or 3.0)
-    sub_style = intent.subtitle_style or brand.get("caption_style_json", {}).get("style") or prefs.get("preferred_subtitle_style") or style_profile.subtitle_style
+    sub_style = (
+        intent.subtitle_style
+        or brand.get("caption_style_json", {}).get("style")
+        or prefs.get("preferred_subtitle_style")
+        or (resolved_gaming_prof.subtitle_style if resolved_gaming_prof else style_profile.subtitle_style)
+    )
 
-    # A platform selection alone is not a request to restyle footage.
-    if not (intent.color_preset or ref or intent.use_reference_style or
+    if not (is_gaming or intent.color_preset or ref or intent.use_reference_style or
             intent.editing_style not in (None, "", "auto_ai_director")):
         color_preset = "none"
     return CreativeDirection(
@@ -240,4 +273,6 @@ def direct_creative_plan(
         white_balance_bs=wb_bs,
         face_clarity=face_clarity,
         sharpen_amount=sharpen_amount,
+        gaming_mode=is_gaming,
+        gaming_style=resolved_gaming_prof.style_id if resolved_gaming_prof else None,
     )

@@ -434,7 +434,7 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
                         ) or 30.0
                         music_file_path = synthesize_authorized_bgm_wav(
                             work_dir / "authorized_bgm.wav",
-                            mood=op.mood if op.mood in {"cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing"} else "cinematic",
+                            mood=op.mood if op.mood in {"cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing", "gaming", "action", "suspense", "horror", "victory", "comedy"} else "cinematic",
                             duration_seconds=max(10.0, est_dur + 2.0),
                         )
                 break
@@ -677,7 +677,7 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
             cursor.redo_stack_json = []
 
         # Generate grounded YouTube Content Assistant package & branded thumbnail when requested or in YouTube Studio mode
-        if intent.generate_youtube_package or intent.youtube_mode or current_plan.youtube_mode or bool(current_plan.chapters):
+        if intent.generate_youtube_package or intent.youtube_mode or current_plan.youtube_mode or current_plan.gaming_mode or bool(current_plan.chapters):
             try:
                 yt_pkg = generate_youtube_content_package(
                     project_title=project.title,
@@ -690,6 +690,7 @@ async def run_autonomous_edit_job(db: AsyncSession, job: ProcessingJob) -> None:
                     brand_profile=brand_dict,
                     media_analyses=[m["analysis_json"] for m in media_dicts if m.get("analysis_json")],
                     ffmpeg_bin=settings.ffmpeg_path,
+                    gaming_profile=current_plan.gaming_profile or None,
                 )
                 yt_thumb_key: str | None = thumb_key
                 cand_yt_thumb = yt_pkg.get("thumbnail_path")

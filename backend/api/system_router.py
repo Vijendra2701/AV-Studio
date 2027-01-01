@@ -127,11 +127,11 @@ async def check_app_update() -> AppUpdateInfoResponse:
         return cached
 
     fallback = AppUpdateInfoResponse(
-        latest_version_name="1.0.9",
-        latest_version_code=10,
-        release_notes="Release v1.0.9: Fixed cloud server connection issues (added root / health endpoint, extended Modal warm window, preserved sessions across transient refresh errors, cold-start retry backoff, stale URL migration, and R8 Retrofit keep rules).",
-        apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.9/AV-Studio.apk",
-        lite_apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.9/AV-Studio-Lite.apk",
+        latest_version_name="1.0.10",
+        latest_version_code=11,
+        release_notes="Release v1.0.10: Full AI YouTube Gaming Video Editor upgrade — game classification (BGMI, Free Fire, GTA, Minecraft, Valorant, Horror, Racing), 10 Gaming Director modes, grounded gameplay event detection, impact FX, gaming neon subtitles, Indian/Hinglish meme reactions, gaming audio moods & SFX, animated Like/Subscribe/Bell buttons, end-screen-safe outro, 5 titles SEO package, 3 gaming thumbnails, 60 FPS preservation, and strict footage/duration preservation (including c2d9c2e reel-timeline checks).",
+        apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.10/AV-Studio.apk",
+        lite_apk_download_url="https://github.com/Vijendra2701/AV-Studio/releases/download/v1.0.10/AV-Studio-Lite.apk",
         expected_signing_sha256=EXPECTED_RELEASE_CERT_SHA256,
         release_page_url="https://github.com/Vijendra2701/AV-Studio/releases/latest",
     )

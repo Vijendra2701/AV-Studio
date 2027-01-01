@@ -76,6 +76,9 @@ class ParsedCommandIntent:
     voice_style: str = "none"
     editing_style: str = "auto_ai_director"
     youtube_mode: bool = False
+    gaming_mode: bool = False
+    gaming_style: str | None = None
+    game_title: str | None = None
     generate_youtube_package: bool = False
     retention_requested: bool = False
     filler_removal_requested: bool = False
@@ -374,7 +377,7 @@ class CommandUnderstandingAgent:
                 (("tutorial", "screen recording", "step by step"), "tutorial"),
                 (("educational", "lecture"), "educational"),
                 (("talking head",), "talking_head"),
-                (("gaming", "gameplay"), "gaming"),
+                (("gaming", "gameplay", "bgmi", "pubg", "free fire", "valorant", "minecraft", "gta", "walkthrough", "frag montage", "esports"), "gaming"),
                 (("travel vlog",), "travel_vlog"),
                 (("daily vlog", "vlog"), "daily_vlog"),
                 (("real estate", "property"), "real_estate"),
@@ -399,6 +402,34 @@ class CommandUnderstandingAgent:
             intent.generate_youtube_package = True
         if intent.editing_style in {"professional_youtube", "educational", "documentary", "talking_head", "podcast", "interview", "gaming", "travel_vlog", "daily_vlog", "tech_review", "product_review", "storytelling", "tutorial", "real_estate", "business_finance"}:
             intent.youtube_mode = True
+        if intent.editing_style == "gaming" or any(
+            k in low for k in ("bgmi", "pubg", "free fire", "valorant", "minecraft", "gta", "gameplay", "gaming", "headshot", "clutch", "walkthrough", "montage")
+        ):
+            intent.gaming_mode = True
+            intent.generate_youtube_package = True
+            for g_phrase, g_sid in (
+                (("funny gaming", "comedy gaming", "gaming meme"), "funny_gaming"),
+                (("cinematic gaming", "cinematic gameplay"), "cinematic_gaming"),
+                (("competitive gaming", "ranked", "esports", "tournament"), "competitive_gaming"),
+                (("gaming highlight", "top plays"), "gaming_highlights"),
+                (("horror gaming", "horror game", "scary game"), "horror_gaming"),
+                (("walkthrough", "playthrough"), "gaming_walkthrough"),
+                (("montage", "fragmovie"), "gaming_montage"),
+                (("story based", "story-based", "story mode"), "story_based_gaming"),
+                (("gaming commentary",), "gaming_commentary"),
+                (("professional gameplay", "pro gameplay"), "professional_gameplay"),
+            ):
+                if any(gp in low for gp in g_phrase):
+                    intent.gaming_style = g_sid
+                    break
+            for g_tok, g_lbl in (
+                ("bgmi", "BGMI"), ("pubg", "BGMI"), ("free fire", "Free Fire"),
+                ("valorant", "Valorant"), ("minecraft", "Minecraft"), ("gta", "GTA"),
+                ("forza", "Racing"), ("need for speed", "Racing"), ("horror", "Horror"),
+            ):
+                if g_tok in low:
+                    intent.game_title = g_lbl
+                    break
 
         if any(k in low for k in ("cinematic", "cinamtic", "film", "movie", "सिनेमैटिक")):
             intent.creative_style = "premium_cinematic"

@@ -9,6 +9,7 @@ from typing import Any
 from av_ai.agents.broll_agent import extract_broll_cues
 from av_ai.agents.command_understanding import ParsedCommandIntent
 from av_ai.agents.creative_director import CreativeDirection, resolve_dimensions
+from av_ai.agents.gaming_director import build_gaming_edit_plan_elements
 from av_ai.agents.meme_agent import plan_meme_operations
 from av_ai.agents.retention_agent import plan_retention_edits
 from av_ai.agents.sound_effect_agent import plan_sound_effect_operations
@@ -863,7 +864,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
             GenerateSubtitlesOperation(
                 language=intent.subtitle_language or "auto",
                 translate_to=intent.subtitle_translate_to,
-                style=direction.subtitle_style if direction.subtitle_style in {"clean_modern", "karaoke_highlight", "word_pop", "minimal_cinema", "brand", "documentary", "youtube_shorts", "emoji_captions", "important_only"} else "clean_modern",
+                style=direction.subtitle_style if direction.subtitle_style in {"clean_modern", "karaoke_highlight", "word_pop", "gaming_neon", "minimal_cinema", "brand", "documentary", "youtube_shorts", "emoji_captions", "important_only"} else "clean_modern",
                 font_family=brand_font,
                 highlight_color=brand_accent,
                 important_keywords=intent.subtitle_keywords,
@@ -871,35 +872,54 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
             )
         )
 
-    # YouTube Structure + Engagement + Chapters (deduplicated against explicit/context timed directives)
     style_prof = direction.style_profile
     is_yt = bool(intent.youtube_mode or (style_prof and style_prof.enable_youtube_structure))
-    yt_struct = build_youtube_structure(
-        intent=intent,
-        media_analyses=analyses,
-        total_duration=total_est,
-        brand_profile=brand_profile,
-        youtube_mode=is_yt,
-    )
-    has_timed_sub_or_bell = any(
-        isinstance(op, MotionGraphicOperation) and op.graphic_kind in {"subscribe_cta", "bell_cta"}
-        for op in remapped_timed_ops
-    ) or any("subscribe trigger:" in n.lower() for n in timed_dir.notes)
-    has_timed_end_screen = any(
-        isinstance(op, MotionGraphicOperation) and op.graphic_kind == "end_screen"
-        for op in remapped_timed_ops
-    )
-    for g in yt_struct.graphics:
-        if has_timed_sub_or_bell and g.graphic_kind in {"subscribe_cta", "bell_cta"}:
-            continue
-        if has_timed_end_screen and g.graphic_kind == "end_screen":
-            continue
-        operations.append(g)
+    is_gaming = bool(getattr(direction, "gaming_mode", False))
+    gaming_profile_dict: dict[str, Any] = {}
+    chapters_out: list[dict[str, Any]] = []
+
+    if is_gaming:
+        g_bundle = build_gaming_edit_plan_elements(
+            instruction=intent.raw_instruction,
+            gaming_style_hint=getattr(direction, "gaming_style", None) or getattr(intent, "gaming_style", None),
+            media_analyses=analyses,
+            total_duration=total_est,
+            brand_profile=brand_profile,
+            has_explicit_timed_ops=bool(timed_dir.has_explicit_timed_ops),
+        )
+        chapters_out = g_bundle.chapters
+        gaming_profile_dict = g_bundle.gaming_profile
+        operations.extend(g_bundle.graphics)
+        operations.extend(g_bundle.camera_ops)
+        operations.extend(g_bundle.meme_ops)
+        operations.extend(g_bundle.sfx_ops)
+    else:
+        yt_struct = build_youtube_structure(
+            intent=intent,
+            media_analyses=analyses,
+            total_duration=total_est,
+            brand_profile=brand_profile,
+            youtube_mode=is_yt,
+        )
+        chapters_out = yt_struct.chapters
+        has_timed_sub_or_bell = any(
+            isinstance(op, MotionGraphicOperation) and op.graphic_kind in {"subscribe_cta", "bell_cta"}
+            for op in remapped_timed_ops
+        ) or any("subscribe trigger:" in n.lower() for n in timed_dir.notes)
+        has_timed_end_screen = any(
+            isinstance(op, MotionGraphicOperation) and op.graphic_kind == "end_screen"
+            for op in remapped_timed_ops
+        )
+        for g in yt_struct.graphics:
+            if has_timed_sub_or_bell and g.graphic_kind in {"subscribe_cta", "bell_cta"}:
+                continue
+            if has_timed_end_screen and g.graphic_kind == "end_screen":
+                continue
+            operations.append(g)
 
     operations.extend(remapped_timed_ops)
 
-    # AI Audience Retention Editing
-    if style_prof and intent.retention_requested:
+    if style_prof and intent.retention_requested and not is_gaming:
         ret_cams, ret_mgs, ret_sfx = plan_retention_edits(
             style=style_prof,
             media_analyses=analyses,
@@ -946,12 +966,13 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
 
     # Music: attach uploaded audio track or authorized procedural/library track if music requested or cinematic reel
     uploaded_audio = [m for m in media_items if m["media_type"] == "audio"]
+    _ALLOWED_MOODS = {"cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing", "romantic", "sad", "happy", "motivational", "comedy", "suspense", "horror", "action", "victory", "gaming"}
     if uploaded_audio and intent.music_volume_delta != "mute":
         operations.append(
             BackgroundMusicOperation(
                 source="uploaded_audio",
                 source_id=uploaded_audio[0]["id"],
-                mood=direction.music_mood if direction.music_mood in {"cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing", "romantic", "sad", "happy", "motivational", "comedy"} else "cinematic",
+                mood=direction.music_mood if direction.music_mood in _ALLOWED_MOODS else "cinematic",
                 volume=direction.music_volume,
                 duck_under_speech=True,
             )
@@ -960,7 +981,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         operations.append(
             BackgroundMusicOperation(
                 source="authorized_library",
-                mood=direction.music_mood if direction.music_mood in {"cinematic", "corporate", "ambient", "emotional", "energetic", "relaxing", "romantic", "sad", "happy", "motivational", "comedy"} else "cinematic",
+                mood=direction.music_mood if direction.music_mood in _ALLOWED_MOODS else "cinematic",
                 volume=direction.music_volume,
                 duck_under_speech=True,
             )
@@ -976,7 +997,7 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         noise_reduction=intent.noise_reduction,
         wind_reduction=intent.wind_reduction,
         hum_removal=intent.hum_removal,
-        voice_isolation=intent.voice_isolation,
+        voice_isolation=(False if is_gaming else intent.voice_isolation),
         echo_reduction=intent.echo_reduction,
         eq_preset=intent.voice_eq_preset or "none",
         voice_style=intent.voice_style if intent.voice_style in {"none", "deeper", "higher", "female_style", "male_style", "cartoon", "robotic", "narrator_pro", "narrator_documentary", "narrator_funny"} else "none",
@@ -1005,11 +1026,14 @@ def _base_plan(project_id, intent, direction, media_items, brand_profile, prior_
         auto_select_media=intent.auto_select_media,
         auto_sync_media=intent.auto_sync_media,
         youtube_mode=is_yt,
+        gaming_mode=is_gaming,
+        gaming_profile=gaming_profile_dict,
         filler_removal_enabled=intent.filler_removal_requested,
         retention_applied=intent.retention_requested,
-        chapters=yt_struct.chapters,
+        chapters=chapters_out,
         voice_policy=voice_policy,
         operations=operations,
-        export=ExportSpec(),
+        export=ExportSpec(fps=0.0 if is_gaming else 30.0),
     )
-    return enforce_voice_preservation(plan), f"Created {direction.editing_style} {direction.aspect_ratio} edit plan."
+    summary_label = f"{gaming_profile_dict.get('gaming_style_label', 'Gaming')} ({gaming_profile_dict.get('game', 'Gameplay')})" if is_gaming else direction.editing_style
+    return enforce_voice_preservation(plan), f"Created {summary_label} {direction.aspect_ratio} edit plan."

@@ -373,15 +373,24 @@ fun PreviewScreen(
                                 }
                             }
                             if (yt.titles.isNotEmpty()) {
-                                Text("Suggested Title: ${yt.titles.first()}", style = MaterialTheme.typography.titleSmall)
+                                Text("Suggested Titles (${yt.titles.size})", style = MaterialTheme.typography.titleSmall)
+                                yt.titles.forEachIndexed { idx, t ->
+                                    Text("${idx + 1}. $t", style = MaterialTheme.typography.bodySmall)
+                                }
+                            }
+                            if (yt.seoKeywords.isNotEmpty()) {
+                                Text("Keywords: ${yt.seoKeywords.joinToString(", ")}", style = MaterialTheme.typography.labelSmall)
                             }
                             if (yt.hashtags.isNotEmpty()) {
                                 Text(yt.hashtags.joinToString(" "), color = VioletAccent, style = MaterialTheme.typography.labelMedium)
                             }
+                            if (yt.pinnedComment.isNotBlank()) {
+                                Text("Pinned Comment: ${yt.pinnedComment}", style = MaterialTheme.typography.bodySmall)
+                            }
                             if (yt.description.isNotBlank()) {
                                 Text(yt.description.take(260) + if (yt.description.length > 260) "..." else "", style = MaterialTheme.typography.bodySmall)
                                 OutlinedButton(onClick = {
-                                    clipboard.setText(AnnotatedString("${yt.titles.firstOrNull().orEmpty()}\n\n${yt.description}\n\n${yt.hashtags.joinToString(" ")}"))
+                                    clipboard.setText(AnnotatedString("${yt.titles.firstOrNull().orEmpty()}\n\n${yt.description}\n\n${yt.hashtags.joinToString(" ")}\n\nPinned Comment: ${yt.pinnedComment}"))
                                 }) {
                                     Icon(Icons.Default.ContentCopy, null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(6.dp))
